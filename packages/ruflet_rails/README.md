@@ -57,6 +57,21 @@ match "/ws", to: Ruflet::Rails.native(Rails.root.join("app/views/ruflet/main.rb"
 Start Rails, then connect a Ruflet mobile or desktop client to that endpoint.
 The Rails gem does not install or serve a second static web application.
 
+Native clients send no `Origin` header. When a browser page from another site
+opens the endpoint, the endpoint logs a warning once per origin and accepts the
+connection. To make it refuse origins other than the app's own host (on any
+port) and localhost, list the origins that may connect:
+
+```ruby
+Ruflet::Rails.configure do |config|
+  config.allowed_origins = %w[https://app.example.com]
+end
+```
+
+`RUFLET_ALLOWED_ORIGINS` (comma-separated) adds to that list. `"*"` accepts
+every origin without a warning; it is also the only way to accept
+`Origin: null`, which `file://` pages and sandboxed iframes send.
+
 ## Build native clients from Rails
 
 Uses the same native build pipeline as `ruflet build`:
@@ -308,6 +323,14 @@ Available helpers: layout (`column`, `row`, `stack`, `card`, `center`,
 (`appbar`, `appbar_action`), forms (`form`, `input`, `textarea`, `dropdown`,
 `submit`), and `widget("progress-bar", value: 0.4)` for anything else in the
 control registry.
+
+These helpers are available in every view of the app, web pages included.
+Where one shares its name with an Action View form helper (`text_field`, and on
+Rails 8 `textarea` and `checkbox`), a call in Action View's shape still reaches
+Action View: `form_with`/`form_for` builders (`f.text_field :title`,
+`f.text_area :body`, `f.check_box :published`) and direct calls such as
+`text_field :post, :title` or `textarea :post, :body` render Rails' markup, as
+they would without ruflet_rails.
 
 Pick the mode per app: `erb_to_native` when HTML should *become* native controls,
 `native_shell` when you want the real web page in a WebView with native chrome.
