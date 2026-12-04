@@ -179,7 +179,10 @@ A relation's limit and offset apply to its writes, `count`, `last` and
 `last` follows the relation's order:
 `User.order(age: :desc).last` is the youngest user. On a distinct relation,
 `count` counts the distinct values of its one selected column, without `NULL`:
-`User.select(:city).distinct.count`.
+`User.select(:city).distinct.count`. A column selected as
+`RufletRecord.sql(...)` counts the distinct rows instead, with `NULL` as one
+of them. `count(:col)` on a distinct relation counts the distinct non-NULL
+values of `col`.
 
 A range with an open end leaves that side unbounded, as in Active Record:
 `18..` is `age >= 18`, `..17` is `age <= 17`, `...18` is `age < 18`, and

@@ -160,11 +160,13 @@ module RufletRecord
 
     # With a limit, offset or distinct this counts from a subquery of the
     # rows the relation selects, as Active Record does: the rows, or the
-    # non-NULL values of +column+ in them. A distinct relation with one
-    # selected column counts that column's distinct values, NULL excluded,
-    # also as Active Record does.
+    # non-NULL values of +column+ in them, distinct ones on a distinct
+    # relation. A distinct relation with one column selected by name counts
+    # that column's distinct values, NULL excluded, also as Active Record
+    # does. One selected as RufletRecord.sql(...) counts the distinct rows.
     def count(column = nil)
-      unless row_window? || @values[:distinct]
+      distinct_column = column.is_a?(SQL::Literal) && column.sql =~ /\bDISTINCT[\s(]/i
+      if !row_window? && (!@values[:distinct] || distinct_column)
         return aggregate("COUNT", column || SQL::Literal.new("*"), integer: true)
       end
 
@@ -175,7 +177,10 @@ module RufletRecord
       column = nil if column.is_a?(SQL::Literal) && column.sql.strip == "*"
       return row_count if column.nil?
 
-      counted = select(SQL::Literal.new("#{SQL.column(@table_name, column)} AS \"count_column\""))
+      # A column that is itself DISTINCT ... already removes the duplicates,
+      # and SQL allows one DISTINCT per SELECT.
+      counted = distinct_column ? distinct(false) : self
+      counted = counted.select(SQL::Literal.new("#{SQL.column(@table_name, column)} AS \"count_column\""))
       counted = counted.reorder unless row_window?
       count_from(counted, "COUNT(\"subquery\".\"count_column\")")
     end

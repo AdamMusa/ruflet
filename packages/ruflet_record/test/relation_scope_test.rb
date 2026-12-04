@@ -121,6 +121,31 @@ class RelationScopeTest < RufletRecordTestCase
     assert_equal 1, User.select(:active).distinct.limit(1).count
   end
 
+  # A column selected as SQL may be several columns or carry an alias, so it
+  # is not counted as one column: the distinct rows are counted, a NULL email
+  # among them.
+  def test_count_of_a_distinct_relation_with_a_column_selected_as_sql
+    assert_equal 6, User.select(RufletRecord.sql("email")).distinct.count
+  end
+
+  # A column that is itself DISTINCT ... counts as on main: one DISTINCT per
+  # SELECT, the same SQL without a limit or offset.
+  def test_count_of_a_distinct_relation_with_a_distinct_sql_column
+    with_posts = User.joins('INNER JOIN "posts" ON "posts"."user_id" = "users"."id"')
+    statements = capture_statements do
+      assert_equal 10, User.distinct.count(RufletRecord.sql("DISTINCT age"))
+      assert_equal 3, with_posts.distinct.count(RufletRecord.sql("distinct users.id"))
+    end
+    assert_equal [
+      [%(SELECT DISTINCT COUNT(DISTINCT age) AS value FROM "users"), []],
+      [%(SELECT DISTINCT COUNT(distinct users.id) AS value FROM "users" INNER JOIN "posts" ON "posts"."user_id" = "users"."id"), []]
+    ], statements
+
+    assert_equal 3, User.distinct.limit(3).count(RufletRecord.sql("DISTINCT age"))
+    assert_equal 2, User.distinct.order(:id).limit(3).offset(8).count(RufletRecord.sql("DISTINCT(age)"))
+    assert_equal 2, with_posts.distinct.order(:id).limit(2).count(RufletRecord.sql("DISTINCT users.id"))
+  end
+
   def test_count_of_a_distinct_join_counts_each_row_once
     with_posts = User.joins('INNER JOIN "posts" ON "posts"."user_id" = "users"."id"')
 
@@ -172,6 +197,7 @@ class RelationScopeTest < RufletRecordTestCase
     assert_equal 9, User.offset(2).last.age
     assert_equal [8, 7], User.order(age: :desc).limit(3).last(2).map(&:age)
     assert_nil User.limit(0).last
+    assert_equal [1, 2], User.limit(3).last("2").map(&:age)
   end
 
   # order(params[:sort]) with no sort given. Active Record ignores a blank
