@@ -3,6 +3,8 @@
 require "minitest/autorun"
 require "stringio"
 require "tmpdir"
+require "json"
+require "rbconfig"
 require "fileutils"
 require_relative "run_ruby_tests"
 
@@ -40,6 +42,10 @@ class RunRubyTestsTest < Minitest::Test
       def test_raises = raise("boom")
     end
   RUBY
+
+  # Skips without the --show-skips the runner passes, so minitest counts the
+  # skip in its summary but never names it.
+  UNNAMED_SKIP = SKIPPING.sub("require \"minitest/autorun\"\n", "ARGV.delete(\"--show-skips\")\nrequire \"minitest/autorun\"\n")
 
   # Exits 0 without running anything minitest reports on.
   SILENT = <<~RUBY
@@ -138,6 +144,57 @@ class RunRubyTestsTest < Minitest::Test
     assert_includes @out.string, "allowed because: CI has no frobnicator"
   end
 
+  # The summary's skip count is the safety net for a skip --show-skips does
+  # not name (another reporter, another output format): strict still fails.
+  def test_strict_fails_on_a_skip_the_summary_counts_but_nobody_named
+    runner = run_files({ "a_test.rb" => UNNAMED_SKIP }, strict: true)
+
+    assert_equal [[1, 0]], runner.runs.map { |run| [run.skip_count, run.skips.length] }
+    refute runner.success?
+    assert_includes @out.string, "skipped 1 test(s) in"
+    assert_includes @out.string, "1 unexpected skip(s)"
+    assert run_files({ "a_test.rb" => UNNAMED_SKIP }, strict: false).success?
+  end
+
+  # ruflet_rails and ruflet_record run `bundle exec rake test` in their own
+  # folder, under their own Gemfile, with --show-skips passed through TESTOPTS.
+  # A stand-in `bundle` on PATH records how it was called and prints what a
+  # rake test run with one skip prints.
+  def test_a_rake_suite_runs_bundle_exec_rake_test_in_its_folder_under_its_gemfile
+    Dir.mktmpdir("run-ruby-tests-rake") do |dir|
+      bin = File.join(dir, "bin")
+      suite_dir = File.join(dir, "pkg")
+      FileUtils.mkdir_p([bin, File.join(suite_dir, "test")])
+      File.write(File.join(suite_dir, "Gemfile"), "")
+      File.write(File.join(suite_dir, "test", "a_test.rb"), PASSING)
+      record = File.join(dir, "bundle.json")
+      File.write(File.join(bin, "bundle"), <<~STUB)
+        #!#{RbConfig.ruby}
+        require "json"
+        File.write(#{record.inspect}, JSON.generate("argv" => ARGV, "cwd" => Dir.pwd,
+                                                    "gemfile" => ENV["BUNDLE_GEMFILE"], "testopts" => ENV["TESTOPTS"]))
+        puts "  1) Skipped:", "RakeTest#test_needs_a_gem [test/a_test.rb:3]:", "frobnicator is not installed", ""
+        puts "2 runs, 1 assertions, 0 failures, 0 errors, 1 skips"
+      STUB
+      File.chmod(0o755, File.join(bin, "bundle"))
+
+      suite = RufletRubyTests::Suite.new(name: "sample", dir: suite_dir, pattern: "test/*_test.rb", rake: true)
+      @out = StringIO.new
+      runner = RufletRubyTests::Runner.new([suite], strict: true, out: @out, allowed: {})
+      with_path(bin) { runner.run }
+
+      assert File.exist?(record), "the runner ran `bundle`"
+      called = JSON.parse(File.read(record))
+      assert_equal %w[exec rake test], called["argv"]
+      assert_equal File.realpath(suite_dir), File.realpath(called["cwd"])
+      assert_equal File.join(suite_dir, "Gemfile"), called["gemfile"]
+      assert_equal "--show-skips", called["testopts"]
+      assert_equal 1, runner.runs.length
+      assert_equal ["RakeTest#test_needs_a_gem"], runner.unexpected_skips.map { |_run, skip| skip.test }
+      refute runner.success?
+    end
+  end
+
   def test_main_exits_nonzero_for_an_unknown_suite
     _out, err = capture_io do
       assert_raises(SystemExit) { RufletRubyTests.main(["no_such_suite"]) }
@@ -151,6 +208,14 @@ class RunRubyTestsTest < Minitest::Test
   end
 
   private
+
+  def with_path(dir)
+    previous = ENV.fetch("PATH", nil)
+    ENV["PATH"] = [dir, previous].compact.join(File::PATH_SEPARATOR)
+    yield
+  ensure
+    ENV["PATH"] = previous
+  end
 
   def run_files(files, strict: true, allowed: {})
     Dir.mktmpdir("run-ruby-tests") do |dir|
