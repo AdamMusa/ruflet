@@ -10,6 +10,7 @@ require "rbconfig"
 require "uri"
 require "yaml"
 
+require_relative "client_bootstrap"
 require_relative "build/support"
 require_relative "build/config_loader"
 require_relative "build/config_schema"
@@ -45,6 +46,7 @@ require_relative "build/contributors/protected_services"
 require_relative "build/contributors/signing"
 require_relative "build/contributors/runtime_mode"
 require_relative "build/contributors/extensions"
+require_relative "build/contributors/startup_hooks"
 require_relative "build/contributors/assets"
 
 module Ruflet
@@ -54,6 +56,7 @@ module Ruflet
     # module reach the same methods and constants as before the split.
     module BuildCommand
       include FlutterSdk
+      include ClientBootstrap
       include Build::Support
       include Build::ConfigLoader
       include Build::ClientDir
@@ -76,12 +79,14 @@ module Ruflet
       include Build::Contributors::Signing
       include Build::Contributors::RuntimeMode
       include Build::Contributors::Extensions
+      include Build::Contributors::StartupHooks
       include Build::Contributors::Assets
 
       def command_build(args)
         self_contained_flag = args.delete("--self")
         lite = args.delete("--lite")
         full = args.delete("--full")
+        strict = args.delete("--strict")
         if lite && full
           warn "build config error: --lite and --full are mutually exclusive"
           return 1
@@ -93,9 +98,9 @@ module Ruflet
         @ruflet_runtime_profile = self_contained ? runtime_profile : :server
         @ruflet_runtime_profile_explicit = !!(lite || full)
         verbose = args.delete("--verbose") || args.delete("-v")
-        platform = (args.shift || "").downcase
+        platform = extract_build_target!(args)
         if platform.empty?
-          warn "Usage: ruflet build <apk|android|aab|ios|ipa|web|macos|windows|linux> [--lite|--full|--self] [--verbose]"
+          warn "Usage: ruflet build <apk|android|aab|appbundle|ios|ipa|web|macos|windows|linux> [--lite|--full|--self] [--verbose]"
           return 1
         end
 
@@ -132,6 +137,9 @@ module Ruflet
         mode = self_contained ? "self-contained #{runtime_profile}" : "server-driven"
         build_note("Preparing #{platform} build (#{mode})")
         config = load_ruflet_config
+        surface_root = TemplateSurfaceCheck.build_root(self, client_dir)
+        return 1 unless TemplateSurfaceCheck.check(self, surface_root, strict: !!strict, config: config)
+
         if runtime_profile == :full && self_contained
           return 1 unless configure_full_runtime_distribution(config, platform, verbose: !!verbose)
         end
@@ -147,7 +155,9 @@ module Ruflet
         )
         return 1 unless ok
 
-        build_args = [*flutter_cmd, *args]
+        # Flutter runs in the client dir; a relative path flag that is broken
+        # there is resolved against the project (CLI-05).
+        build_args = [*flutter_cmd, *resolve_flutter_path_args(args, client_dir: client_dir, platform: platform)]
         build_args << "--codesign" if ios_device_build_needs_codesign_flag?(requested_platform, build_args)
         target_entrypoint = flutter_target_entrypoint(client_dir, self_contained: !!self_contained)
         build_args += ["--target", target_entrypoint] if target_entrypoint
@@ -215,11 +225,13 @@ module Ruflet
 
         export_platform_build_outputs(client_dir, platform, verbose: !!verbose) if ok
         ok ? 0 : 1
+      rescue Commands::UsageError => e
+        Commands.report_stop("build", e)
       end
 
       def command_install(args)
         verbose = args.delete("--verbose") || args.delete("-v")
-        device_id = extract_option_value!(args, "--device", "-d")
+        device_id = extract_option_value!(args, "--device", "-d") || extract_equals_option_value!(args, "--device")
 
         client_dir = ensure_flutter_client_dir(verbose: !!verbose)
         unless client_dir
