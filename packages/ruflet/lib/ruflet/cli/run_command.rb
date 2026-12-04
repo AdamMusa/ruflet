@@ -38,12 +38,17 @@ module Ruflet
 
       def command_run(args)
         options = parse_run_options(args)
+        return report_run_device_unsupported(options[:device]) if options[:device]
 
         script_token = args.shift || "main"
         script_path = resolve_script(script_token)
         unless script_path
           warn "Script not found: #{script_token}"
           warn "Expected: ./#{script_token}.rb, ./#{script_token}, or explicit file path."
+          return 1
+        end
+        template_root = TemplateSurfaceCheck.run_root(self)
+        if template_root && !TemplateSurfaceCheck.check(self, template_root, strict: options[:strict], files: [script_path])
           return 1
         end
 
@@ -107,6 +112,8 @@ module Ruflet
           elapsed_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
           puts "Restarted in #{elapsed_ms}ms"
         end
+      rescue Commands::HelpRequested => e
+        Commands.report_stop("run", e)
       ensure
         reload_input_thread&.kill if defined?(reload_input_thread)
         Signal.trap("INT", previous_int) if defined?(previous_int) && previous_int
@@ -138,14 +145,35 @@ module Ruflet
 
       def parse_run_options(args)
         options = { target: "mobile", requested_port: 8550, reload: true }
+        # --strict is read only as written, before OptionParser, so that no
+        # abbreviation of it (-s, --st, ...) comes to mean it: those stay
+        # unknown flags, as before it existed. Arguments after `--` are left.
+        terminator = args.index("--") || args.length
+        if args.first(terminator).include?("--strict")
+          options[:strict] = true
+          args.replace(args.first(terminator).reject { |arg| arg == "--strict" } + args.drop(terminator))
+        end
         parser = OptionParser.new do |o|
           o.on("--web") { options[:target] = "web" }
-          o.on("--desktop") { options[:target] = "desktop" }
+          # -d reached --desktop as its only abbreviation before --device
+          # existed, and must keep doing so (as must --d and --de).
+          o.on("-d", "--desktop", "--de", "--d") { options[:target] = "desktop" }
           o.on("--port PORT", Integer) { |v| options[:requested_port] = v }
           o.on("--no-reload") { options[:reload] = false }
+          o.on("--device ID") { |v| options[:device] = v }
+          o.on("-h", "--help") { raise Commands::HelpRequested }
         end
         parser.parse!(args)
         options
+      end
+
+      # `--device` is reserved for running the app's own Flutter client on a
+      # device; until that exists, say how to get the app onto one.
+      def report_run_device_unsupported(device)
+        warn "ruflet run: --device is not supported yet."
+        warn "To open the app on a phone or emulator, run `ruflet run` and scan the QR code with Ruflet Explorer,"
+        warn "or build and install it: `ruflet build apk --self`, then `ruflet install --device #{device}`."
+        1
       end
 
       def build_runtime_command(script_path, gemfile_path:, env:, reload: false)
@@ -607,7 +635,7 @@ module Ruflet
           root = ENV["RUFLET_CLIENT_DIR"]
           root = File.expand_path("ruflet_client", Dir.pwd) if root.to_s.strip.empty?
           root = nil unless Dir.exist?(root)
-          root ||= ensure_prebuilt_client(desktop: true)
+          root ||= ensure_prebuilt_client(desktop: true, use_cache_if_check_fails: true)
         end
         return nil unless root && Dir.exist?(root)
 
@@ -658,7 +686,7 @@ module Ruflet
         root = ENV["RUFLET_CLIENT_DIR"]
         root = File.expand_path("ruflet_client", Dir.pwd) if root.to_s.strip.empty?
         root = nil unless Dir.exist?(root)
-        root ||= ensure_prebuilt_client(web: true)
+        root ||= ensure_prebuilt_client(web: true, use_cache_if_check_fails: true)
         return nil unless root && Dir.exist?(root)
 
         client_build_roots(root).each do |base|
@@ -670,7 +698,11 @@ module Ruflet
         nil
       end
 
-      def ensure_prebuilt_client(web: false, desktop: false, platform: nil, force: false)
+      # use_cache_if_check_fails: the run path passes true, so a complete cache
+      # is still used when the optional periodic update check cannot reach
+      # GitHub (offline, DNS failure, 5xx, rate limit). `ruflet update` leaves
+      # it false: there the check is the point, so failing to run it fails.
+      def ensure_prebuilt_client(web: false, desktop: false, platform: nil, force: false, use_cache_if_check_fails: false)
         platform ||= host_platform_name
         return nil if platform.nil?
 
@@ -693,7 +725,15 @@ module Ruflet
           manifest = read_client_manifest(cache_root)
           return cache_root unless client_update_due?(manifest)
 
-          release = fetch_release_for_version(wanted_assets: wanted_assets)
+          begin
+            release = fetch_release_for_version(wanted_assets: wanted_assets)
+          rescue StandardError => e
+            raise unless use_cache_if_check_fails
+
+            # Not marked as checked, so the next run tries again.
+            warn "Could not check for a newer client (#{e.message}); using the cached one"
+            return cache_root
+          end
           if release.nil? || client_release_current?(manifest, release, wanted_assets)
             mark_client_update_checked(cache_root)
             return cache_root

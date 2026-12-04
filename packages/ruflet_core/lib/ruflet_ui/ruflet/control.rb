@@ -144,9 +144,6 @@ module Ruflet
 
       props.each { |k, v| patch[k] = serialize_value(v) }
       patch["controls"] = children.map(&:to_patch) unless children.empty?
-      if ENV["RUFLET_DEBUG"] == "1" && type == "floatingactionbutton"
-        Kernel.warn("[to_patch] #{patch.inspect}")
-      end
       patch
     end
 
@@ -164,6 +161,10 @@ module Ruflet
 
     def serialize_value(value)
       case value
+      when nil
+        # Sent as null, as Page#update sends it: the to_h branch below would
+        # turn nil into {} (nil.to_h), which the client reads as a value.
+        nil
       when Control
         value.to_patch
       when Ruflet::IconData
