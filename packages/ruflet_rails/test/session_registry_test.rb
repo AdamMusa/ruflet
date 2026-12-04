@@ -148,6 +148,9 @@ class RufletRailsSessionRegistryTest < Minitest::Test
         )
       end
     end
+    # Other tests in the same process (Action View, rails-html-sanitizer) need
+    # the real ::Rails back, so save it and restore it in the ensure.
+    previous_rails = Object.const_defined?(:Rails, false) ? Object.send(:remove_const, :Rails) : nil
     Object.const_set(:Rails, fake_rails)
 
     endpoint = Ruflet::Rails::Protocol::Endpoint.new(server: Object.new)
@@ -156,7 +159,8 @@ class RufletRailsSessionRegistryTest < Minitest::Test
     assert wrapped
     assert_equal :wrapped, result
   ensure
-    Object.send(:remove_const, :Rails) if Object.const_defined?(:Rails) && Object.const_get(:Rails) == fake_rails
+    Object.send(:remove_const, :Rails) if Object.const_defined?(:Rails, false) && Object.const_get(:Rails) == fake_rails
+    Object.const_set(:Rails, previous_rails) if previous_rails && !Object.const_defined?(:Rails, false)
   end
 
   class FakeWebSocket

@@ -153,8 +153,8 @@ middleware and the controller's callbacks (`before_action`, `after_action`,
 `around_action`) do not run, and `cookies`, `flash` and CSRF tokens are not
 available. `session` is a hash held by the connection, and `params` holds form
 fields and trailing path segments. A filter such as
-`before_action :authenticate_user!` therefore does not guard an erb_to_native
-screen; check what the screen needs inside the action. The first time a
+`before_action :authenticate_user!` or `http_basic_authenticate_with` therefore
+does not guard an erb_to_native screen; check what the screen needs inside the action. The first time a
 controller with callbacks of its own serves a screen, the log names the
 skipped callbacks once (set `RUFLET_RAILS_QUIET_CALLBACKS=1` to silence it).
 

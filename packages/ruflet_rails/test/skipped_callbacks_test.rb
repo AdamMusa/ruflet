@@ -179,6 +179,51 @@ class RufletSkippedCallbacksTest < Minitest::Test
     assert_match %r{\Abefore_action \(block at [^)]*skipped_callbacks_test\.rb:\d+\)\z}, names.first
   end
 
+  # A development reload defines a new class under the same name. It repeats
+  # the line only when the callbacks changed.
+  def test_a_reloaded_class_repeats_the_line_only_when_its_callbacks_change
+    define = lambda do |*filters|
+      self.class.send(:remove_const, :CbreloadedController) if self.class.const_defined?(:CbreloadedController, false)
+      klass = Class.new(ActionController::Base)
+      self.class.const_set(:CbreloadedController, klass)
+      filters.each do |filter|
+        klass.define_method(filter) {}
+        klass.before_action(filter)
+      end
+      klass
+    end
+    report = ->(klass) { SkippedCallbacks.stub(:log, ->(message) { @logged << message }) { SkippedCallbacks.report(klass) } }
+
+    report.call(define.call(:require_login!))
+    report.call(define.call(:require_login!))
+    assert_equal 1, @logged.length, @logged.inspect
+
+    report.call(define.call(:require_login!, :require_admin!))
+    assert_equal 2, @logged.length, @logged.inspect
+    assert_includes @logged.last, "before_action :require_admin!"
+
+    klass = define.call(:require_login!, :require_admin!)
+    report.call(klass)
+    klass.define_method(:audit!) {}
+    klass.before_action(:audit!)
+    report.call(klass)
+    assert_equal 3, @logged.length, @logged.inspect
+    assert_includes @logged.last, "before_action :audit!"
+  ensure
+    self.class.send(:remove_const, :CbreloadedController) if self.class.const_defined?(:CbreloadedController, false)
+  end
+
+  # http_basic_authenticate_with declares its block inside actionpack, but it
+  # is the app's own access guard, so it is listed by the macro's name.
+  def test_http_basic_authenticate_with_is_listed_by_its_macro
+    klass = Class.new(ActionController::Base) do
+      http_basic_authenticate_with name: "admin", password: "secret"
+      def home; end
+    end
+
+    assert_equal ["before_action (http_basic_authenticate_with)"], SkippedCallbacks.skipped(klass)
+  end
+
   # Loading a controller base runs its load hooks, so reporting must not load
   # one the app has not. That needs a process where ActionController::API is
   # still an autoload, which this one is not (it is used above).

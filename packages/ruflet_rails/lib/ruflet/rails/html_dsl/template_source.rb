@@ -269,11 +269,19 @@ module Ruflet
         # Not listed: callbacks every controller inherits from
         # ActionController::Base (CSRF verification, and whatever gems install
         # there), and blocks Rails' own macros declare (allow_browser,
-        # rate_limit). They guard parts of a request that do not exist here.
+        # rate_limit, content_security_policy). They guard parts of a request
+        # that do not exist here. The exception is an access guard the app
+        # declares with a Rails macro (http_basic_authenticate_with): it is
+        # listed by the macro's name, since it no longer guards the screen.
         # Set RUFLET_RAILS_QUIET_CALLBACKS=1 to silence the line.
         module SkippedCallbacks
           QUIET_ENV = "RUFLET_RAILS_QUIET_CALLBACKS"
           FRAMEWORK_GEMS = %w[actionpack actionview activesupport railties].freeze
+          # Framework files whose callback blocks are access guards an app
+          # declares, keyed to the macro that declares them.
+          GUARD_MACROS = {
+            "action_controller/metal/http_authentication.rb" => "http_basic_authenticate_with"
+          }.freeze
 
           @reported = {}
           @mutex = Mutex.new
@@ -302,6 +310,10 @@ module Ruflet
               inherited = framework_chain
               klass._process_action_callbacks.filter_map do |callback|
                 next if inherited.include?([callback.kind, callback.filter])
+
+                if (macro = guard_macro(callback.filter))
+                  next "#{callback.kind}_action (#{macro})"
+                end
                 next if framework_code?(klass, callback.filter)
 
                 "#{callback.kind}_action #{describe(callback.filter)}"
@@ -355,6 +367,16 @@ module Ruflet
               file && framework_roots.any? { |root| file.start_with?(root) }
             rescue NameError
               false
+            end
+
+            # The macro behind a framework block that guards access, if any.
+            def guard_macro(filter)
+              return unless filter.is_a?(Proc)
+
+              file = filter.source_location&.first
+              return unless file && framework_roots.any? { |root| file.start_with?(root) }
+
+              GUARD_MACROS.find { |suffix, _| file.end_with?("/#{suffix}") }&.last
             end
 
             def framework_roots
