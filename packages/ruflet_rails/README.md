@@ -156,7 +156,8 @@ fields and trailing path segments. A filter such as
 `before_action :authenticate_user!` or `http_basic_authenticate_with` therefore
 does not guard an erb_to_native screen; check what the screen needs inside the
 action. The first time a controller with callbacks of its own serves a screen,
-the log names the skipped callbacks once (set `RUFLET_RAILS_QUIET_CALLBACKS=1` to silence it).
+the log names the skipped callbacks once (set
+`RUFLET_RAILS_QUIET_CALLBACKS=1` to silence it).
 
 ```erb
 <%# app/views/native/counter.html.erb %>
