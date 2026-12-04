@@ -613,6 +613,50 @@ class RufletCliFlutterSdkTest < Minitest::Test
     end
   end
 
+  # The install refused the newer SDK without raising (here its sha256);
+  # the build still gets the SDK it already has.
+  def test_a_refused_newer_sdk_uses_the_installed_one
+    Dir.mktmpdir do |home|
+      installed = install_managed_sdk(home, "3.41.2")
+      sdk, = downloading_sdk({ channel: "stable", source: :metadata }, bytes: ARCHIVE_BYTES[0, 1000])
+
+      with_singleton_method(Dir, :home, -> { home }) do
+        result = nil
+        _out, err = capture_io { result = sdk.send(:ensure_flutter_sdk_downloaded, client_dir: nil) }
+
+        assert_equal installed, result
+        assert_includes err, "flutter_macos_arm64_3.44.0-stable.zip does not match its published SHA-256"
+        assert_includes err, "Using the Flutter SDK already installed at #{installed}"
+        refute_includes err, "Flutter auto-install failed"
+        refute File.exist?(managed_root(home, "3.44.0"))
+      end
+    end
+  end
+
+  def test_an_sdk_archive_without_a_flutter_sdk_is_refused
+    Dir.mktmpdir do |home|
+      sdk, calls = downloading_sdk({ channel: "stable", source: :metadata })
+      sdk.define_singleton_method(:extract_archive) do |_archive, destination|
+        calls[:extracted_into] << destination
+        FileUtils.mkdir_p(File.join(destination, "flutter"))
+        File.write(File.join(destination, "flutter", "README.md"), "not an SDK")
+        true
+      end
+
+      with_singleton_method(Dir, :home, -> { home }) do
+        result = :unset
+        _out, err = capture_io { result = sdk.send(:ensure_flutter_sdk_downloaded, client_dir: nil) }
+
+        assert_nil result
+        assert_includes err, "flutter_macos_arm64_3.44.0-stable.zip does not contain a Flutter SDK; not installing it"
+        assert_equal 1, calls[:extracted_into].length
+        refute File.exist?(managed_root(home, "3.44.0"))
+        assert_equal [], Dir.children(File.join(home, ".ruflet", "flutter", "3.44.0")), "no staging directory is left behind"
+        assert_nil sdk.send(:installed_managed_flutter_sdk_root)
+      end
+    end
+  end
+
   def test_a_failed_download_of_a_pinned_sdk_does_not_substitute_another_version
     Dir.mktmpdir do |home|
       install_managed_sdk(home, "3.41.2")
@@ -688,10 +732,27 @@ class RufletCliFlutterSdkTest < Minitest::Test
 
       refute DummySdk.new.send(:legacy_flutter_sdk_works?, flutter, timeout: 2)
       child = Integer(File.read(child_pid_file).strip, 10)
-      if Ruflet::CLI::VerifiedInstall.process_alive?(child)
+      unless process_gone_within?(child, seconds: 5)
         Process.kill("KILL", child)
         flunk "the child flutter started (#{child}) still runs after the check"
       end
+    end
+  end
+
+  # The killed child is an orphan: it stays a zombie, which still answers
+  # kill(0), until launchd/init reaps it, and that takes a while under load.
+  # A zombie counts as gone; a child that really still runs (`sleep 30`)
+  # outlives the wait.
+  def process_gone_within?(pid, seconds:)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    loop do
+      return true unless Ruflet::CLI::VerifiedInstall.process_alive?(pid)
+
+      state = IO.popen(["ps", "-o", "stat=", "-p", pid.to_s], err: File::NULL, &:read).strip
+      return true if state.empty? || state.start_with?("Z")
+      return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+      Kernel.sleep(0.1)
     end
   end
 

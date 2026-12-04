@@ -1473,7 +1473,7 @@ class RufletCliRunCommandTest < Minitest::Test
         assert_equal cache, root
         assert_includes err, "ruflet_explorer-web.tar.gz does not match its published SHA-256 (expected #{digest2.delete_prefix('sha256:')}"
         assert_includes err, "Could not install the newer client; using the cached one"
-        assert_equal checked_at, read_manifest(cache)["checked_at"], "a refresh that failed is retried on the next run"
+        refute_equal checked_at, read_manifest(cache)["checked_at"], "a refused release waits for the next periodic check"
 
         # `ruflet update --force`: the update fails, the cache is not deleted.
         _out, err = capture_io { root = runner.send(:ensure_prebuilt_client, web: true, platform: "macos", force: true) }
@@ -1484,6 +1484,43 @@ class RufletCliRunCommandTest < Minitest::Test
         assert_equal "<html>build1</html>", File.read(File.join(web, "index.html"))
         assert File.file?(File.join(web, "flutter_bootstrap.js"))
         assert_equal File.size(File.join(dir, "src-build1", "main.dart.js")), File.size(File.join(web, "main.dart.js"))
+        assert_empty leftover_staging(cache)
+      end
+    end
+  end
+
+  # A newer build whose archive never matches its digest (a bad upload) was
+  # downloaded again on every `ruflet run --web`. It is refused once per
+  # periodic check instead; a download that raised is still retried at once
+  # (test_a_failed_refresh_download_keeps_the_cached_client_on_the_run_path).
+  def test_a_refused_client_release_is_not_downloaded_again_before_the_next_check
+    with_client_env(interval: nil) do
+      Dir.mktmpdir do |dir|
+        build1, digest1 = web_client_archive(dir, "build1")
+        build2, = web_client_archive(dir, "build2")
+        releases = [
+          prebuild_release(explorer_manifest_id: 700, web_url: "https://example.test/1.tar.gz", web_digest: digest1),
+          prebuild_release(explorer_manifest_id: 701, web_url: "https://example.test/2.tar.gz", web_digest: "sha256:#{'0' * 64}")
+        ]
+        runner, cache, downloads = client_runner(dir, releases, "https://example.test/1.tar.gz" => build1, "https://example.test/2.tar.gz" => build2)
+        capture_io { runner.send(:ensure_prebuilt_client, web: true, platform: "macos") }
+        due = lambda do
+          File.write(File.join(cache, "manifest.json"), JSON.generate(read_manifest(cache).merge("checked_at" => (Time.now.utc - (7 * 60 * 60)).iso8601)))
+        end
+        due.call
+
+        3.times do
+          root = :unset
+          capture_io { root = runner.send(:ensure_prebuilt_client, web: true, platform: "macos", use_cache_if_check_fails: true) }
+          assert_equal cache, root
+        end
+        assert_equal ["https://example.test/1.tar.gz", "https://example.test/2.tar.gz"], downloads
+
+        # The next periodic check tries the release again.
+        due.call
+        capture_io { runner.send(:ensure_prebuilt_client, web: true, platform: "macos", use_cache_if_check_fails: true) }
+        assert_equal 3, downloads.length
+        assert_equal "<html>build1</html>", File.read(File.join(cache, "web", "index.html"))
         assert_empty leftover_staging(cache)
       end
     end

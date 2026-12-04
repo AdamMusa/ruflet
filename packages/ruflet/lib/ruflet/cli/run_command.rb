@@ -759,6 +759,11 @@ module Ruflet
         unless installed_assets
           return nil unless keep_cache
 
+          # The release itself was refused (a digest mismatch, an archive
+          # that does not extract or holds no client, a missing asset), so
+          # downloading it again on every run cannot help: try again at the
+          # next periodic check. A download that raised is retried next run.
+          mark_client_update_checked(cache_root)
           warn "Could not install the newer client; using the cached one"
           return cache_root
         end
