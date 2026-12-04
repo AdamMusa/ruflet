@@ -356,13 +356,16 @@ class ConnectionThreadsTest < RufletRecordTestCase
   end
 
   # A forked child has only the thread that forked, so a lock another
-  # thread held at the fork is free there.
+  # thread held at the fork is free there, and a thread that was waiting
+  # for it at the fork is not in line there.
   def test_a_lock_whose_owner_is_gone_is_free
     skip "no fork here" unless Process.respond_to?(:fork)
-    lock = RufletRecord::Adapters::ThreadLock.new(0)
+    lock = RufletRecord::Adapters::ThreadLock.new(10_000)
     held = Queue.new
     holder = Thread.new { lock.synchronize { held << true; sleep } }
     held.pop
+    waiter = Thread.new { lock.synchronize { :taken } }
+    assert wait_until { lock.instance_variable_get(:@waiters).include?(waiter) }, "a thread waits in line"
     # The child must not inherit an open SQLite connection.
     RufletRecord.connection.close
     pid = fork do
@@ -374,6 +377,7 @@ class ConnectionThreadsTest < RufletRecordTestCase
       exit!(taken ? 0 : 1)
     end
     _, status = Process.wait2(pid)
+    waiter.kill.join
     holder.kill
     holder.join
 
