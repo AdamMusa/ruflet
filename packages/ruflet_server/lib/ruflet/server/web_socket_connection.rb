@@ -56,7 +56,7 @@ module Ruflet
       token = Array.new(8) { rand(256) }.pack("C*")
       @pong_mutex.synchronize { @awaited_pongs[token] = false }
       writer = Thread.new do
-        Thread.current.report_on_exception = false
+        Thread.current.report_on_exception = false if Thread.current.respond_to?(:report_on_exception=)
         send_frame(0x9, token)
         true
       rescue StandardError
