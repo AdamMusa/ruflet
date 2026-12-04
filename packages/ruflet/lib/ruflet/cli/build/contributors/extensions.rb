@@ -472,10 +472,21 @@ module Ruflet
           # of the file with FAT_CLIENT markers, so only the lines between the
           # list's opening and its closing `];` are searched for one. An
           # entrypoint without the list has nowhere to register and is left as is.
+          # A list written on one line (`... = <RufletExtension>[];`) is split
+          # after its `[` so the registration lands inside it.
           def insert_missing_extension(content, extension_line)
             lines = content.lines
             list_index = lines.index { |line| line.include?(EXTENSION_LIST_OPENING) }
             return content unless list_index
+
+            opening = lines[list_index]
+            split_at = opening.index(EXTENSION_LIST_OPENING) + EXTENSION_LIST_OPENING.length
+            rest = opening[split_at..].strip
+            if rest.end_with?("];")
+              indent = opening[/\A[ \t]*/]
+              lines[list_index, 1] = ["#{opening[0...split_at]}\n", extension_line, "#{indent}#{rest}\n"]
+              return lines.join
+            end
 
             close_index = (list_index + 1...lines.length).find { |index| lines[index].lstrip.start_with?("];") }
             marker_index =

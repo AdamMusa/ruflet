@@ -167,6 +167,51 @@ class RufletCliBuildExtensionRegistrationTest < Minitest::Test
     DART
   end
 
+  def test_a_one_line_list_is_split_so_the_registration_is_inside_it
+    content = <<~DART
+      Future<void> main() async {
+        final extensions = <RufletExtension>[];
+        runApp(extensions);
+      }
+    DART
+
+    assert_equal <<~DART, insert(content, "    ext_pkg.Extension(),\n")
+      Future<void> main() async {
+        final extensions = <RufletExtension>[
+          ext_pkg.Extension(),
+        ];
+        runApp(extensions);
+      }
+    DART
+
+    assert_equal <<~DART, insert("final extensions = <RufletExtension>[ruflet_ads.Extension()];\n", "  ext_pkg.Extension(),\n")
+      final extensions = <RufletExtension>[
+        ext_pkg.Extension(),
+      ruflet_ads.Extension()];
+    DART
+  end
+
+  def test_a_comment_after_the_list_opening_does_not_split_it
+    content = <<~DART
+      final extensions = <RufletExtension>[ // registered below
+        ruflet_ads.Extension(),
+        // --FAT_CLIENT_START--
+        ruflet_audio.Extension(),
+        // --FAT_CLIENT_END--
+      ];
+    DART
+
+    assert_equal <<~DART, insert(content, "  ext_pkg.Extension(),\n")
+      final extensions = <RufletExtension>[ // registered below
+        ruflet_ads.Extension(),
+        ext_pkg.Extension(),
+        // --FAT_CLIENT_START--
+        ruflet_audio.Extension(),
+        // --FAT_CLIENT_END--
+      ];
+    DART
+  end
+
   private
 
   def insert(content, extension_line)
