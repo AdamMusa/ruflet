@@ -219,6 +219,9 @@ still waits 5000 ms for another thread. So do not wait inside a transaction
 block for another thread that uses the database. A `Signal.trap` handler
 cannot take the connection (CRuby does not allow locking a `Mutex` there). Its
 statements run at once, as before, even inside another thread's transaction.
+A `Timeout`, `Thread#raise` or `Thread#kill` that arrives while a transaction
+opens, commits or rolls back waits until that is done, so SQLite is never
+left with a transaction open.
 
 On Ruflet's mruby VM threads are cooperative and the connection takes no lock.
 A VM thread that writes while another VM thread's transaction block is

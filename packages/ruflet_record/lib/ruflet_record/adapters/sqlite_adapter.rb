@@ -77,32 +77,38 @@ module RufletRecord
       def run_transaction
         savepoint = SQL.quote_identifier("ruflet_record_#{@transaction_depth}")
         outermost = @transaction_depth.zero?
-        # If BEGIN or SAVEPOINT fails, nothing was opened: its own error
-        # propagates, and an open outer transaction is left alone.
-        execute(outermost ? "BEGIN IMMEDIATE" : "SAVEPOINT #{savepoint}")
-        @transaction_depth += 1
-        completed = false
-        failed = false
+        opened = false
+        state = :running
         begin
+          # If BEGIN or SAVEPOINT fails, nothing was opened: its own error
+          # propagates, and an open outer transaction is left alone.
+          # Interrupts (Thread#raise, Thread#kill, Timeout) wait until the
+          # depth matches what SQLite has open, then land inside this begin.
+          without_interrupts do
+            execute(outermost ? "BEGIN IMMEDIATE" : "SAVEPOINT #{savepoint}")
+            @transaction_depth += 1
+            opened = true
+          end
           result = yield
-          completed = true
+          state = :completed
           result
         rescue Exception => error
-          failed = true
-          @transaction_depth -= 1
-          rollback_transaction(outermost, savepoint)
+          state = :failed
           # `raise error`, not a bare `raise`: in mruby a bare `raise` raises
           # an empty RuntimeError instead of re-raising the current error.
           raise error
         ensure
           # Also reached by a non-local exit, which skips both the code after
-          # `yield` and the rescue above.
-          unless failed
-            @transaction_depth -= 1
-            if !completed && aborting_thread?
-              rollback_transaction(outermost, savepoint)
-            else
-              commit_transaction(outermost, savepoint)
+          # `yield` and the rescue above. A second interrupt cannot cut the
+          # rollback or commit short and leave SQLite's transaction open.
+          if opened
+            without_interrupts do
+              @transaction_depth -= 1
+              if state == :failed || (state == :running && aborting_thread?)
+                rollback_transaction(outermost, savepoint)
+              else
+                commit_transaction(outermost, savepoint)
+              end
             end
           end
         end
@@ -146,6 +152,14 @@ module RufletRecord
           execute("ROLLBACK TO SAVEPOINT #{savepoint}")
           execute("RELEASE SAVEPOINT #{savepoint}")
         end
+      end
+
+      # mruby's cooperative Thread has no asynchronous interrupts and no
+      # Thread.handle_interrupt.
+      def without_interrupts(&block)
+        return yield unless Object.const_defined?(:Thread) && Thread.respond_to?(:handle_interrupt)
+
+        Thread.handle_interrupt(Object => :never, &block)
       end
 
       # Thread#kill runs ensure blocks but not rescue blocks; its half-done

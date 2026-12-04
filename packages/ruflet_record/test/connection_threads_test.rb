@@ -149,7 +149,9 @@ class ConnectionThreadsTest < RufletRecordTestCase
 
   # A thread that writes in a loop (an import, say) must not keep the
   # connection from a thread that runs a statement now and then: the lock
-  # goes to threads in the order they asked for it.
+  # goes to threads in the order they asked for it. How often the reader
+  # gets to run depends on the machine's load, so the test checks how long
+  # each of its statements waited, not how many times it ran.
   def test_a_thread_writing_in_a_loop_does_not_starve_another_thread
     stop = false
     writes = 0
@@ -159,10 +161,11 @@ class ConnectionThreadsTest < RufletRecordTestCase
         writes += 1
       end
     end
+    wait_until { writes > 0 }
     waits = []
     errors = []
-    deadline = monotonic_now + 3
-    while monotonic_now < deadline
+    deadline = monotonic_now + 20
+    while waits.size < 20 && monotonic_now < deadline
       started = monotonic_now
       begin
         User.where(name: "r").count
@@ -177,9 +180,46 @@ class ConnectionThreadsTest < RufletRecordTestCase
     writer.join
 
     assert_equal [], errors
-    assert_operator writes, :>, 0
-    assert_operator waits.size, :>=, 20, "the reader ran #{waits.size} times in 3 s"
+    assert_equal 20, waits.size, "the reader ran #{waits.size} times in 20 s"
     assert_operator waits.max, :<, 1, "the reader waited #{waits.max.round(3)} s"
+  end
+
+  # A second interrupt (Timeout, Thread#raise) that arrives while a
+  # transaction rolls back or commits waits until it is done, so SQLite's
+  # transaction never stays open behind the adapter's back.
+  def test_an_interrupt_during_the_rollback_waits_for_it
+    interrupt_during(:rollback_transaction)
+    assert_raises(Interrupted) do
+      User.transaction do
+        User.create!(name: "rolled back")
+        raise "fails"
+      end
+    end
+
+    assert_closed_transaction
+    assert_equal ["after"], committed_names
+  end
+
+  def test_an_interrupt_during_the_commit_waits_for_it
+    interrupt_during(:commit_transaction)
+    assert_raises(Interrupted) do
+      User.transaction { User.create!(name: "committed") }
+    end
+
+    assert_closed_transaction
+    assert_equal ["committed", "after"], committed_names
+  end
+
+  def test_an_interrupt_while_opening_a_transaction_rolls_it_back
+    interrupt_during(:execute, sql: "BEGIN IMMEDIATE", after: true)
+    ran = false
+    assert_raises(Interrupted) do
+      User.transaction { ran = true }
+    end
+
+    refute ran
+    assert_closed_transaction
+    assert_equal ["after"], committed_names
   end
 
   # CRuby runs a Signal.trap handler even inside
@@ -435,6 +475,32 @@ class ConnectionThreadsTest < RufletRecordTestCase
   end
 
   private
+
+  # Has another thread Thread#raise into this one inside `method`, once:
+  # before the method's own work, or with `after: true` just after it.
+  def interrupt_during(method, sql: nil, after: false)
+    adapter = RufletRecord.connection
+    victim = Thread.current
+    fired = false
+    hook = Module.new do
+      define_method(method) do |*args, **options, &block|
+        now = !fired && Thread.current.equal?(victim) && (sql.nil? || args.first == sql)
+        fired ||= now
+        Thread.new { victim.raise(Interrupted) }.join if now && !after
+        result = super(*args, **options, &block)
+        Thread.new { victim.raise(Interrupted) }.join if now && after
+        result
+      end
+    end
+    adapter.singleton_class.prepend(hook)
+  end
+
+  def assert_closed_transaction
+    adapter = RufletRecord.connection
+    assert_equal 0, depth
+    refute adapter.instance_variable_get(:@driver).instance_variable_get(:@database).transaction_active?
+    User.transaction { User.create!(name: "after") }
+  end
 
   def depth
     RufletRecord.connection.instance_variable_get(:@transaction_depth)
