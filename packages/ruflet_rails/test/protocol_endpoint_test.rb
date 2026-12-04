@@ -169,6 +169,24 @@ class RufletProtocolEndpointTest < Minitest::Test
     [first_client, second_server, second_client, third_server, third_client].each { |io| io&.close rescue nil }
   end
 
+  # A hijack that raises or yields no IO must not keep the reserved slot.
+  def test_a_failed_hijack_frees_its_slot_under_ruflet_max_connections
+    previous = ENV["RUFLET_MAX_CONNECTIONS"]
+    ENV["RUFLET_MAX_CONNECTIONS"] = "1"
+    runner = Ruflet::Rails::Protocol::Runner.new { |page| page.title = "Capped" }
+    endpoint = runner.build_endpoint(path: "/ws")
+
+    raising = hijack_env(nil).merge("rack.hijack" => -> { raise IOError, "hijack failed" })
+    assert_equal 500, endpoint.call(raising).first
+    assert_equal 400, endpoint.call(hijack_env(nil)).first
+
+    server_io, client_io = UNIXSocket.pair
+    assert_equal(-1, endpoint.call(hijack_env(server_io)).first, "a failed hijack kept its slot")
+  ensure
+    ENV["RUFLET_MAX_CONNECTIONS"] = previous
+    [server_io, client_io].each { |io| io&.close rescue nil }
+  end
+
   def test_connections_are_not_capped_without_ruflet_max_connections
     runner = Ruflet::Rails::Protocol::Runner.new { |page| page.title = "Open" }
     endpoint = runner.build_endpoint(path: "/ws")

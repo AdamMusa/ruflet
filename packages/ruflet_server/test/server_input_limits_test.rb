@@ -4,6 +4,8 @@ require_relative "test_helper"
 require "securerandom"
 require "base64"
 require "io/wait"
+require "stringio"
+require "socket"
 
 # A live Ruflet::Server on an ephemeral port, driven by raw sockets the way a
 # hostile or broken client would: what it costs before the client registers,
@@ -59,6 +61,60 @@ class RufletServerInputLimitsTest < Minitest::Test
     response = http_exchange(server, "GET /health HTTP/1.1\r\n#{headers}")
 
     assert_match(%r{\AHTTP/1\.1 431 }, response)
+  end
+
+  def test_exactly_100_header_fields_are_still_served
+    server = start_server
+    headers = (1..100).map { |n| "X-Field-#{n}: #{n}\r\n" }.join
+
+    response = http_exchange(server, "GET /health HTTP/1.1\r\n#{headers}\r\n")
+
+    assert_match(%r{\AHTTP/1\.1 200 OK\r\n}, response)
+  end
+
+  # Lines end at "\r\n" only, as with gets("\r\n"): a bare "\n" stays inside
+  # the line, also where it falls on a chunk boundary or a CRLF is split
+  # across two chunks.
+  def test_http_lines_end_only_at_crlf
+    server = Ruflet::Server.new(host: "127.0.0.1", port: 0) { |_page| nil }
+    chunk = Ruflet::Server::HTTP_LINE_CHUNK_BYTES
+    long = "a" * (chunk - 1)
+    io = StringIO.new("GET /health HTTP/1.1\nHost: x\r\n" \
+                      "#{long}\n#{long}\r\n" \
+                      "#{"b" * (chunk - 1)}\r\n" \
+                      "tail\n")
+
+    read = -> { server.send(:read_http_line, io, BUDGET, 431, "too large") }
+
+    assert_equal "GET /health HTTP/1.1\nHost: x\r\n", read.call
+    assert_equal "#{long}\n#{long}\r\n", read.call
+    assert_equal "#{"b" * (chunk - 1)}\r\n", read.call
+    assert_equal "tail\n", read.call, "at end of stream the partial line is returned"
+    assert_nil read.call
+  end
+
+  # Under a task scheduler (mruby, or a Rails app with a Task constant) the
+  # head is read with recv_nonblock into a buffer; the same limits apply.
+  def test_the_task_scheduler_reader_applies_the_same_limits
+    server = Ruflet::Server.new(host: "127.0.0.1", port: 0) { |_page| nil }
+    server.define_singleton_method(:task_scheduler?) { true }
+
+    socket = ChunkedSocket.new(["GET /health HTTP/1.1\r\nHo", "st: x\r\n\r\n"])
+    assert_equal ["/health", { "host" => "x" }], server.send(:read_http_upgrade_request, socket)
+
+    # A line that never ends: refused at the budget, not read to the end.
+    socket = ChunkedSocket.new(Array.new((BUDGET / 4096) + 8) { "p" * 4096 })
+    error = assert_raises(Ruflet::Server::RequestHeadTooLarge) { server.send(:read_http_upgrade_request, socket) }
+    assert_equal 414, error.status
+    assert_operator socket.bytes_read, :<=, BUDGET + 4096
+
+    socket = ChunkedSocket.new(["GET / HTTP/1.1\r\n"] + Array.new((BUDGET / 4096) + 8) { "h" * 4096 })
+    error = assert_raises(Ruflet::Server::RequestHeadTooLarge) { server.send(:read_http_upgrade_request, socket) }
+    assert_equal 431, error.status
+
+    socket = ChunkedSocket.new(["GET / HTTP/1.1\r\n" + (1..101).map { |n| "X-#{n}: #{n}\r\n" }.join + "\r\n"])
+    error = assert_raises(Ruflet::Server::RequestHeadTooLarge) { server.send(:read_http_upgrade_request, socket) }
+    assert_equal 431, error.status
   end
 
   # Every line is far under the budget; together they pass it. The request
@@ -188,6 +244,29 @@ class RufletServerInputLimitsTest < Minitest::Test
     end
   end
 
+  # The refusal is logged once per episode: again after a slot has freed
+  # and the cap is reached anew, not for every refused socket.
+  def test_the_connection_limit_is_logged_once_per_episode
+    set_env("RUFLET_MAX_CONNECTIONS", "1")
+    server = Ruflet::Server.new(host: "127.0.0.1", port: 0) { |_page| nil }
+    refuse = lambda do
+      pair = UNIXSocket.pair
+      @clients.concat(pair)
+      server.send(:refuse_connection, pair.first)
+    end
+
+    assert server.send(:reserve_connection_slot)
+    refute server.send(:reserve_connection_slot)
+    _out, first = capture_io { 2.times { refuse.call } }
+    assert_equal 1, first.scan("RUFLET_MAX_CONNECTIONS=1").size
+
+    server.send(:release_connection_slot)
+    assert server.send(:reserve_connection_slot)
+    refute server.send(:reserve_connection_slot)
+    _out, second = capture_io { refuse.call }
+    assert_equal 1, second.scan("RUFLET_MAX_CONNECTIONS=1").size
+  end
+
   def test_connections_are_unlimited_without_ruflet_max_connections
     server = start_server
     Array.new(30) { connect(server) }
@@ -241,6 +320,22 @@ class RufletServerInputLimitsTest < Minitest::Test
   end
 
   private
+
+  # Hands out the given chunks through recv_nonblock, then end of stream.
+  class ChunkedSocket
+    attr_reader :bytes_read
+
+    def initialize(chunks)
+      @chunks = chunks.dup
+      @bytes_read = 0
+    end
+
+    def recv_nonblock(_length)
+      chunk = @chunks.shift
+      @bytes_read += chunk.bytesize if chunk
+      chunk
+    end
+  end
 
   def start_server(handshake_timeout: nil, register_timeout: nil, &app)
     server = Ruflet::Server.new(host: "127.0.0.1", port: 0, &(app || proc { |_page| nil }))

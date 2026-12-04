@@ -159,6 +159,51 @@ class RufletWebSocketConnectionLimitsTest < Minitest::Test
     end
   end
 
+  # A limit of 0 would refuse every message, so 0 and negative values are
+  # ignored like any other invalid value.
+  def test_zero_or_negative_ruflet_max_message_bytes_keeps_the_default
+    %w[0 -1].each do |raw|
+      with_env("RUFLET_MAX_MESSAGE_BYTES" => raw) do
+        _out, err = capture_io do
+          connection = Ruflet::WebSocketConnection.new(StringIO.new(frame(0x2, "hello")))
+          assert_equal Ruflet::ServerLimits::DEFAULT_MAX_MESSAGE_BYTES, connection.max_message_bytes, raw
+          assert_equal "hello", connection.read_message, raw
+        end
+
+        assert_includes err, "RUFLET_MAX_MESSAGE_BYTES=#{raw.inspect}"
+      end
+    end
+  end
+
+  # 0 would refuse every connection; it means unlimited, as unset does.
+  def test_zero_or_negative_ruflet_max_connections_means_unlimited
+    %w[0 -1].each do |raw|
+      with_env("RUFLET_MAX_CONNECTIONS" => raw) do
+        _out, err = capture_io { assert_nil Ruflet::ServerLimits.max_connections, raw }
+
+        assert_includes err, "RUFLET_MAX_CONNECTIONS=#{raw.inspect}"
+      end
+    end
+  end
+
+  # The server decodes its own messages for the trace with no depth limit,
+  # so a deep page tree is traced instead of reported as a decode error.
+  def test_the_outgoing_trace_decodes_messages_deeper_than_the_client_limit
+    value = nil
+    (Ruflet::WireCodec::MAX_NESTING_DEPTH + 10).times { value = [value] }
+    socket = DuplexSocket.new("")
+    connection = Ruflet::WebSocketConnection.new(socket)
+
+    output = nil
+    with_env("RUFLET_PROTOCOL_TRACE" => "1") do
+      output, = capture_io { connection.send_binary(Ruflet::WireCodec.pack(value)) }
+    end
+
+    assert_includes output, "ruby->client"
+    refute_includes output, "decode_error"
+    refute_empty socket.written
+  end
+
   def test_unmasking_does_not_print_the_io_buffer_experimental_warning
     _out, err = capture_subprocess_io do
       lib = File.expand_path("../lib", __dir__)
