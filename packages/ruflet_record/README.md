@@ -183,8 +183,9 @@ Nested transactions use SQLite savepoints.
 
 Every thread shares the one connection. On CRuby a thread holds it for each
 statement and for a whole transaction block. Another thread's reads and writes
-wait until the block ends; they never join its transaction. A thread that
-waits longer than `timeout` milliseconds gets
+wait until the block ends; they never join its transaction. Waiting threads
+take the connection in the order they asked for it, so a thread that writes
+in a loop does not hold up the others. A thread that waits longer than `timeout` milliseconds gets
 `StatementInvalid: database is locked`. A `timeout` below the default 5000
 still waits 5000 ms for another thread. So do not wait inside a transaction
 block for another thread that uses the database. A `Signal.trap` handler

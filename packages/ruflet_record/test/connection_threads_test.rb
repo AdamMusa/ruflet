@@ -147,6 +147,146 @@ class ConnectionThreadsTest < RufletRecordTestCase
     assert_equal 600, User.count
   end
 
+  # A thread that writes in a loop (an import, say) must not keep the
+  # connection from a thread that runs a statement now and then: the lock
+  # goes to threads in the order they asked for it.
+  def test_a_thread_writing_in_a_loop_does_not_starve_another_thread
+    stop = false
+    writes = 0
+    writer = Thread.new do
+      until stop
+        User.create!(name: "w")
+        writes += 1
+      end
+    end
+    waits = []
+    errors = []
+    deadline = monotonic_now + 3
+    while monotonic_now < deadline
+      started = monotonic_now
+      begin
+        User.where(name: "r").count
+        User.create!(name: "r")
+      rescue RufletRecord::StatementInvalid, RufletRecord::RecordNotSaved => error
+        errors << error.message
+      end
+      waits << monotonic_now - started
+      sleep 0.01
+    end
+    stop = true
+    writer.join
+
+    assert_equal [], errors
+    assert_operator writes, :>, 0
+    assert_operator waits.size, :>=, 20, "the reader ran #{waits.size} times in 3 s"
+    assert_operator waits.max, :<, 1, "the reader waited #{waits.max.round(3)} s"
+  end
+
+  # CRuby runs a Signal.trap handler even inside
+  # Thread.handle_interrupt(Object => :never), so a handler's raise can land
+  # just after acquire took the lock or inside the release. Either way the
+  # lock ends up free.
+  def test_a_raise_right_after_taking_the_lock_leaves_it_free
+    lock = RufletRecord::Adapters::ThreadLock.new(0)
+    hook = Module.new do
+      define_method(:acquire) do
+        super()
+        raise Interrupted if Thread.current[:raise_after_acquire]
+      end
+      private :acquire
+    end
+    lock.singleton_class.prepend(hook)
+    Thread.current[:raise_after_acquire] = true
+    assert_raises(Interrupted) { lock.synchronize { flunk "ran the block" } }
+    Thread.current[:raise_after_acquire] = false
+
+    assert lock_free?(lock)
+    assert_equal :taken, Thread.new { lock.synchronize { :taken } }.value
+  ensure
+    Thread.current[:raise_after_acquire] = nil
+  end
+
+  def test_a_raise_inside_the_release_leaves_the_lock_free
+    lock = RufletRecord::Adapters::ThreadLock.new(0)
+    raised = false
+    hook = Module.new do
+      define_method(:release) do
+        unless raised
+          raised = true
+          raise Interrupted
+        end
+        super()
+      end
+      private :release
+    end
+    lock.singleton_class.prepend(hook)
+    assert_raises(Interrupted) { lock.synchronize { :inner } }
+
+    assert raised
+    assert lock_free?(lock)
+    assert_equal :taken, Thread.new { lock.synchronize { :taken } }.value
+  end
+
+  # An app's Signal.trap handler that raises, rescued by the app, while the
+  # main thread runs statements and another thread writes. Afterwards the
+  # connection is free and a third thread writes at once.
+  def test_a_raising_signal_trap_handler_never_leaves_the_connection_held
+    skip "no SIGUSR2 here" unless Signal.list.key?("USR2")
+    "".encode("UTF-16LE")
+    "".encode("UTF-16BE")
+    cancel = Class.new(Exception)
+    armed = false
+    previous = Signal.trap("USR2") do
+      if armed
+        armed = false
+        raise cancel
+      end
+    end
+    trapped = true
+    stop = false
+    background = Thread.new do
+      until stop
+        User.create!(name: "bg")
+        sleep 0.001
+      end
+    end
+    sender = Thread.new do
+      loop do
+        Process.kill("USR2", Process.pid)
+        sleep 0.0005
+      end
+    end
+    cancels = 0
+    calls = 0
+    while cancels < 50 && calls < 100_000
+      calls += 1
+      begin
+        armed = true
+        calls.even? ? User.count : User.create!(name: "main")
+        armed = false
+      rescue cancel
+        cancels += 1
+      end
+    end
+    sender.kill.join
+    armed = false
+    stop = true
+    background.join
+
+    lock = RufletRecord.connection.instance_variable_get(:@lock)
+    assert lock_free?(lock), "owner=#{lock.instance_variable_get(:@owner).inspect} depth=#{lock.instance_variable_get(:@depth)}"
+    refute lock.instance_variable_get(:@mutex).locked?
+    assert_equal [], lock.instance_variable_get(:@waiters)
+    third = Thread.new { User.create!(name: "third").name }
+    refute_nil third.join(10), "a third thread writes at once"
+    assert_equal "third", third.value
+  ensure
+    sender&.kill
+    stop = true
+    background&.join
+    Signal.trap("USR2", previous) if trapped
+  end
+
   def test_killing_the_transaction_thread_lets_a_waiting_thread_write
     reconnect(timeout: 60_000)
     a_open = Queue.new

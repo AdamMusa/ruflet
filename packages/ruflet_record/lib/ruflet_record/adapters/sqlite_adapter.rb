@@ -262,10 +262,12 @@ module RufletRecord
       # The connection lock on CRuby. It is reentrant, so statements inside a
       # transaction block and nested transactions (savepoints) run as before.
       # A thread owns it, not a fiber, so an Enumerator stepped inside a
-      # transaction block uses the same connection. A thread that cannot take
-      # it within `timeout_ms` gets StatementInvalid. A Signal.trap handler
-      # cannot take it (CRuby forbids Mutex#lock there), so a handler's
-      # statements run without it, as they did before this lock existed.
+      # transaction block uses the same connection. It is fair: threads take
+      # it in the order they asked for it, so a thread that writes in a loop
+      # cannot keep it from the others. A thread that cannot take it within
+      # `timeout_ms` gets StatementInvalid. A Signal.trap handler cannot take
+      # it (CRuby forbids Mutex#lock there), so a handler's statements run
+      # without it, as they did before this lock existed.
       class ThreadLock
         def initialize(timeout_ms)
           @timeout_ms = timeout_ms.to_i < 0 ? 0 : timeout_ms.to_i
@@ -273,20 +275,43 @@ module RufletRecord
           @released = ConditionVariable.new
           @owner = nil
           @depth = 0
+          # Threads waiting for the lock, oldest first.
+          @waiters = []
+          # Threads about to lock @mutex. Ruby's Mutex is not fair either: a
+          # thread that unlocks it and locks it again at once, as a thread
+          # that writes in a loop does, keeps the GVL and wins every time.
+          # So a release that frees the lock gives way to them. It is only a
+          # hint: a wrong count costs a Thread.pass, nothing else.
+          @arriving = 0
         end
 
         def synchronize
-          acquired = false
+          current = Thread.current
+          # Only this thread changes the depth while it owns the lock.
+          held = @owner.equal?(current) ? @depth : 0
           begin
-            # Interrupts (Thread#kill, Thread#raise, Timeout) wait until
-            # `acquired` is set, so the ensure releases exactly the locks this
-            # thread took.
-            Thread.handle_interrupt(Object => :never) do
-              acquired = acquire
-            end
+            # Interrupts (Thread#kill, Thread#raise, Timeout) wait until the
+            # lock is taken, so the ensure releases exactly what this call
+            # took.
+            Thread.handle_interrupt(Object => :never) { acquire }
             yield
           ensure
-            Thread.handle_interrupt(Object => :never) { release } if acquired
+            # Releases what this call took. It goes by the lock's own state,
+            # not by a flag set after acquire returns, and it runs again when
+            # a Signal.trap handler raises inside it (handle_interrupt does
+            # not hold back trap handlers); that error then goes on.
+            error = nil
+            attempts = 0
+            begin
+              attempts += 1
+              Thread.handle_interrupt(Object => :never) do
+                release while @owner.equal?(current) && @depth > held
+              end
+            rescue Exception => e
+              error ||= e
+              retry if attempts < 3
+            end
+            raise error if error
           end
         end
 
@@ -294,49 +319,92 @@ module RufletRecord
 
         # Takes the lock and returns true. In a Signal.trap handler, where
         # Mutex#lock raises ThreadError, it takes nothing and returns false.
+        # Mutex#synchronize, written in C, leaves no gap between locking and
+        # unlocking @mutex for a trap handler's raise to land in.
         def acquire
-          begin
-            @mutex.lock
-          rescue ThreadError
-            return false
+          # Inside its own hold a thread takes it again without @mutex: only
+          # the owner changes the depth, and a transaction's statements do
+          # not contend with the threads waiting for it.
+          if @owner.equal?(Thread.current) && @depth > 0
+            @depth += 1
+            return true
           end
+          entered = false
+          @arriving += 1
           begin
-            take(Thread.current)
+            @mutex.synchronize do
+              entered = true
+              @arriving -= 1
+              take(Thread.current)
+            end
           ensure
-            @mutex.unlock
+            @arriving -= 1 unless entered
           end
           true
+        rescue ThreadError
+          raise if entered
+
+          false
         end
 
+        # The depth is set before the owner, here and in release, so a raise
+        # between the two never leaves this thread owning the lock at depth 0.
         def take(current)
           if @owner.equal?(current)
             @depth += 1
             return
           end
-          deadline = nil
-          # A dead owner (a forked child, for one) never releases the lock.
-          while @owner && @owner.alive?
-            deadline ||= monotonic_now + (@timeout_ms / 1000.0)
-            remaining = deadline - monotonic_now
-            if remaining <= 0
-              raise StatementInvalid,
-                    "database is locked (another thread held the connection for over #{@timeout_ms} ms)"
-            end
-            # A thread that is waiting can still be killed or timed out.
-            Thread.handle_interrupt(Object => :on_blocking) { @released.wait(@mutex, remaining) }
+          drop_dead_waiters
+          if free? && @waiters.empty?
+            @depth = 1
+            @owner = current
+            return
           end
-          @owner = current
-          @depth = 1
+          @waiters << current
+          taken = false
+          begin
+            deadline = monotonic_now + (@timeout_ms / 1000.0)
+            until free? && @waiters.first.equal?(current)
+              remaining = deadline - monotonic_now
+              if remaining <= 0
+                raise StatementInvalid,
+                      "database is locked (another thread held the connection for over #{@timeout_ms} ms)"
+              end
+              # A thread that is waiting can still be killed or timed out.
+              Thread.handle_interrupt(Object => :on_blocking) { @released.wait(@mutex, remaining) }
+              drop_dead_waiters
+            end
+            @depth = 1
+            @owner = current
+            taken = true
+          ensure
+            @waiters.delete(current)
+            # The next thread in line may now be first.
+            @released.broadcast unless taken
+          end
         end
 
         def release
-          @mutex.synchronize do
+          if @depth > 1
             @depth -= 1
-            if @depth.zero?
-              @owner = nil
-              @released.broadcast
-            end
+            return
           end
+          @mutex.synchronize do
+            @released.broadcast
+            @owner = nil
+            @depth = 0
+          end
+          Thread.pass if @arriving > 0
+        end
+
+        # A dead owner or waiter (in a forked child, for one) never releases
+        # the lock or takes its turn.
+        def free?
+          @owner.nil? || !@owner.alive?
+        end
+
+        def drop_dead_waiters
+          @waiters.shift while @waiters.first && !@waiters.first.alive?
         end
 
         def monotonic_now
