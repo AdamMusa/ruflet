@@ -81,8 +81,11 @@ module Ruflet
     # reached this one.
     def block_slot_state = @services&.length
 
+    # One pop at a time: the embedded VM's Array#pop takes no count.
     def restore_block_slot_state(length)
-      @services.pop(@services.length - length) if @services && length
+      return unless @services && length
+
+      @services.pop while @services.length > length
     end
 
     def collect_service(node)

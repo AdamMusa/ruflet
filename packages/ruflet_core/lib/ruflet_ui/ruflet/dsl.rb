@@ -651,11 +651,12 @@ module Ruflet
         [@seq, @services.length, target, target.length]
       end
 
+      # One pop at a time: the embedded VM's Array#pop takes no count.
       def restore_block_slot_state(state)
         seq, services, target, length = state
         @seq = seq
-        @services.pop(@services.length - services)
-        target.pop(target.length - length)
+        @services.pop while @services.length > services
+        target.pop while target.length > length
       end
 
       def build_widget(type, **props, &block) = control(type.to_s, **props, &block)
