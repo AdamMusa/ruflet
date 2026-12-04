@@ -90,6 +90,21 @@ class RufletRailsSessionResumeTest < Minitest::Test
       @server_io.closed?
     end
 
+    # The peer goes away without a FIN: nothing reads this socket any more,
+    # so the server's writes to it block once its buffer is full.
+    def stop_reading!
+      @reader.kill
+      @reader.join
+    end
+
+    # Fills the server-to-client buffer without the connection's write lock
+    # (as when an earlier write ended exactly at the buffer limit).
+    def fill_server_send_buffer!
+      loop { @server_io.write_nonblock("x" * 4096) }
+    rescue IO::WaitWritable, Errno::EAGAIN
+      nil
+    end
+
     private
 
     def send_message(action, payload)
@@ -317,6 +332,84 @@ class RufletRailsSessionResumeTest < Minitest::Test
     assert_includes reconnect.read_until("count 3").inspect, "count 3"
     assert_equal 1, Ruflet::Rails.sessions.size
     refute_nil Ruflet::Rails.sessions[session_id]
+  end
+
+  # The resumed client then drops for good, and the registry drops its
+  # session. A later client presenting that id keeps the id with a fresh
+  # Page, as on main, not the Page the earlier fallback handed over.
+  def test_an_id_resumed_through_the_close_fallback_is_not_resumed_again_after_the_registry_drops_it
+    @config.session_resume_probe_timeout = 10
+    endpoint = counter_endpoint
+    old = client(endpoint, closes_on_ping: true)
+    session_id = old.register(nil)
+    button = wire_id(old.read_until("+1"), "+1")
+    old.click(button)
+    old.read_until("count 1")
+
+    reconnect = client(endpoint)
+    assert_equal session_id, reconnect.register(session_id)
+    assert_includes reconnect.read_until("+1").inspect, "count 1", "precondition: the fallback resumed the Page"
+    reconnect.close
+    deadline = Time.now + 3
+    sleep 0.02 until Ruflet::Rails.sessions[session_id].nil? || Time.now > deadline
+    assert_nil Ruflet::Rails.sessions[session_id], "precondition: the registry dropped the session"
+
+    later = client(endpoint)
+    assert_equal session_id, later.register(session_id), "an id the registry dropped is kept, as on main"
+    page = later.read_until("+1").inspect
+    assert_includes page, "count 0", "the later client gets a fresh Page"
+    refute_includes page, "count 1"
+  end
+
+  # A server-side writer (a broadcast, a timer, a job) is blocked on the
+  # full send buffer of the reconnecting client's dropped socket, and holds
+  # its write lock. The probe must not wait on that write: the reconnect
+  # resumes at the probe timeout, as on main it resumes at once.
+  def test_a_reconnect_resumes_while_a_writer_is_blocked_on_the_dead_socket
+    @config.session_resume_probe_timeout = 0.3
+    label = nil
+    endpoint = Ruflet::Rails::Protocol::Runner.new do |page|
+      label = Ruflet::UI::ControlFactory.build(:text, value: "hello")
+      page.add(label)
+    end.build_endpoint(path: "/ws")
+    old = client(endpoint)
+    session_id = old.register(nil)
+    old.read_until("hello")
+    old.stop_reading!
+    pusher = Thread.new do
+      Thread.current.report_on_exception = false
+      Ruflet::Rails.sessions[session_id].page.update(label, value: "x" * 2_000_000)
+    end
+    sleep 0.5
+    assert pusher.alive?, "precondition: the push to the dead socket is blocked"
+
+    assert_prompt_resume(endpoint, session_id)
+  ensure
+    pusher&.kill
+  end
+
+  # The dropped socket's send buffer is full, so the ping frame itself
+  # cannot be written.
+  def test_a_reconnect_resumes_when_the_dead_sockets_send_buffer_is_full
+    @config.session_resume_probe_timeout = 0.3
+    endpoint = counter_endpoint
+    old = client(endpoint)
+    session_id = old.register(nil)
+    old.read_until("+1")
+    old.stop_reading!
+    old.fill_server_send_buffer!
+
+    assert_prompt_resume(endpoint, session_id)
+  end
+
+  def assert_prompt_resume(endpoint, session_id)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    reconnect = client(endpoint)
+    resumed_id = reconnect.register(session_id)
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+    assert_equal session_id, resumed_id, "the reconnecting client resumes its session"
+    assert_operator elapsed, :<, 2.5, "the probe is bounded by its timeout"
   end
 
   # A client that registers again on its own socket owns the session: the

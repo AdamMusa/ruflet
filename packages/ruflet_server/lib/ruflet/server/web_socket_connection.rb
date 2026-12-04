@@ -40,16 +40,32 @@ module Ruflet
     # dart:io answer pings themselves, so a live client answers even while
     # its app is idle. False on timeout, on a closed socket, or when the
     # ping cannot be written.
+    #
+    # The whole call, the write included, is bounded by +timeout+. Writing
+    # the ping can block with no limit: another writer may hold the write
+    # lock while it is stuck on a dead peer's full send buffer, or the
+    # buffer is full and this write blocks by itself. So the frame is
+    # written from a short-lived thread. If that write is still blocked at
+    # the deadline, the peer is not reading and ping returns false. The
+    # thread ends when its write completes or fails (the socket closes),
+    # and a late pong for the dropped token is ignored.
     def ping(timeout: 1.0)
       return false if closed?
 
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
       token = Array.new(8) { rand(256) }.pack("C*")
       @pong_mutex.synchronize { @awaited_pongs[token] = false }
-      send_frame(0x9, token)
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
+      writer = Thread.new do
+        Thread.current.report_on_exception = false
+        send_frame(0x9, token)
+        true
+      rescue StandardError
+        false
+      end
       loop do
         return true if @pong_mutex.synchronize { @awaited_pongs[token] }
         return false if closed? || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        return false if !writer.alive? && writer.value == false
 
         sleep PING_POLL_INTERVAL
       end

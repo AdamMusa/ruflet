@@ -98,6 +98,38 @@ class RufletWebSocketConnectionTest < Minitest::Test
     client_io&.close
   end
 
+  # A peer that stopped reading: the server's send buffer is full, so the
+  # ping frame cannot be written. ping must still return at its timeout.
+  def test_ping_returns_at_its_timeout_when_the_send_buffer_is_full
+    server_io, client_io = UNIXSocket.pair
+    connection = Ruflet::WebSocketConnection.new(server_io)
+    fill_send_buffer(server_io)
+
+    assert_ping_returns_false_in_time(connection)
+  ensure
+    [client_io, server_io].each { |io| io&.close unless io&.closed? }
+  end
+
+  # Another writer (a broadcast or page.update to a dead peer) is blocked
+  # on the full buffer and holds the write lock.
+  def test_ping_returns_at_its_timeout_while_another_writer_is_blocked
+    server_io, client_io = UNIXSocket.pair
+    connection = Ruflet::WebSocketConnection.new(server_io)
+    writer = Thread.new do
+      Thread.current.report_on_exception = false
+      connection.send_binary("x" * 2_000_000)
+    rescue IOError, SystemCallError
+      nil
+    end
+    sleep 0.2
+    assert writer.alive?, "precondition: the other write is blocked"
+
+    assert_ping_returns_false_in_time(connection)
+  ensure
+    [client_io, server_io].each { |io| io&.close unless io&.closed? }
+    writer&.join(1)
+  end
+
   def test_pongs_still_do_not_end_read_message
     pong = masked_frame(opcode: 0xA, payload: "late".b)
     message = masked_frame(opcode: 0x2, payload: "data".b)
@@ -107,6 +139,23 @@ class RufletWebSocketConnectionTest < Minitest::Test
   end
 
   private
+
+  def fill_send_buffer(io)
+    loop { io.write_nonblock("x" * 4096) }
+  rescue IO::WaitWritable, Errno::EAGAIN
+    nil
+  end
+
+  def assert_ping_returns_false_in_time(connection)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    pinger = Thread.new { connection.ping(timeout: 0.2) }
+
+    assert pinger.join(5), "ping did not return within 5 s"
+    assert_equal false, pinger.value
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 3
+  ensure
+    pinger&.kill
+  end
 
   def read_server_frame(io)
     header = io.read(2)
