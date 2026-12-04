@@ -37,6 +37,12 @@ class RufletRailsTemplateSourceTest < Minitest::Test
     assert_equal({ "url" => "/native/counter", "body" => "<column><text>count 2</text></column>" }, @result["redirect"])
   end
 
+  # The session belongs to the connection, not to a controller: what
+  # NativeController#counter_increment stored, ProfileController reads.
+  def test_every_controller_in_a_session_shares_its_session
+    assert_equal({ "url" => "/profile", "body" => "<text>profile sees 2</text>" }, @result["other_controller"])
+  end
+
   def test_a_redirect_loop_stops_with_an_error_screen
     body = @result["redirect_loop"]["body"]
 

@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Boots a minimal Rails app in this process (development reloading, the
-# ruflet_rails Railtie loaded) with a NativeController and its ERB screens,
+# ruflet_rails Railtie loaded) with two controllers and their ERB screens,
 # fetches screens through Ruflet::Rails::HtmlDsl::TemplateSource, the fetcher
 # erb_to_native uses in production, and prints what came back as one JSON line.
 #
@@ -88,6 +88,14 @@ write("app/controllers/native_controller.rb", <<~RUBY)
     end
   end
 RUBY
+# A second controller in the same session: /profile -> ProfileController#show.
+write("app/controllers/profile_controller.rb", <<~CONTROLLER)
+  class ProfileController < ActionController::Base
+    def show
+      @count = session[:count].to_i
+    end
+  end
+CONTROLLER
 write("app/views/native/home.html.erb", <<~ERB)
   <column><text>home <%= shout(@who) %></text><%= button "Up", on_click: "/native/counter/increment" %><%= render "nav" %></column>
 ERB
@@ -95,6 +103,7 @@ write("app/views/native/_nav.html.erb", "<text>nav</text>\n")
 write("app/views/native/counter.html.erb", "<column><text>count <%= @count %></text></column>\n")
 write("app/views/native/device.html.erb", "<text>feature <%= @feature %></text>\n")
 write("app/views/native/greet.html.erb", "<text>hi <%= @name %></text>\n")
+write("app/views/profile/show.html.erb", "<text>profile sees <%= @count %></text>\n")
 
 class TemplateSourceApp < Rails::Application
   config.load_defaults "#{Rails::VERSION::MAJOR}.#{Rails::VERSION::MINOR}"
@@ -124,6 +133,7 @@ result["counter"] = fetch.call("/native/counter")
 result["increment_1"] = fetch.call("/native/counter/increment")
 result["increment_2"] = fetch.call("/native/counter/increment")
 result["redirect"] = fetch.call("/native/go_counter")
+result["other_controller"] = fetch.call("/profile")
 result["redirect_loop"] = fetch.call("/native/loop_forever")
 result["render_other"] = fetch.call("/native/summary")
 result["path_param"] = fetch.call("/native/device/camera")
