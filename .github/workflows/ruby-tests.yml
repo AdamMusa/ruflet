@@ -12,6 +12,9 @@ name: Ruby tests
 # and the pinned mruby. Because of that, --strict fails the run on any skipped
 # test: a skip here means a check quietly stopped running.
 #
+# The lockfiles are audited for advisories by dependency-audit.yml, not here,
+# so a newly published advisory does not fail every unrelated change.
+#
 # build-ruflet-client.yml still runs the core suites before it builds the
 # release clients. It runs them on the default gems of the .ruby-version Ruby,
 # without Bundler, so that path stays covered as well.
@@ -20,6 +23,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - '.github/workflows/dependency-audit.yml'
       - '.github/workflows/ruby-tests.yml'
       - '.ruby-version'
       - 'packages/**'
@@ -28,6 +32,7 @@ on:
   push:
     branches: [main]
     paths:
+      - '.github/workflows/dependency-audit.yml'
       - '.github/workflows/ruby-tests.yml'
       - '.ruby-version'
       - 'packages/**'
@@ -46,8 +51,7 @@ concurrency:
   cancel-in-progress: true
 
 # macOS: parts of the CLI branch on the host being darwin, and the suites have
-# only been verified there. ubuntu-24.04 for the audit, not ubuntu-latest:
-# ruby/setup-ruby has no build of the .ruby-version Ruby for ubuntu-26.04.
+# only been verified there.
 jobs:
   core:
     name: ruflet_core, ruflet_server, ruflet
@@ -151,33 +155,3 @@ jobs:
           RUFLET_MRUBY: ${{ github.workspace }}/mruby
         run: ruby tools/run_ruby_tests.rb --strict ruflet_rails ruflet_record ruby_runtime tools
 
-  audit:
-    name: Dependency audit
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout ruflet
-        uses: actions/checkout@v5
-
-      - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: .ruby-version
-
-      - name: Install bundler-audit
-        run: gem install bundler-audit --no-document
-
-      # The core packages commit no lockfile. Resolve one as `bundle install`
-      # would, so their test toolchains are audited too.
-      - name: Audit every package's lockfile
-        run: |
-          bundle-audit update
-          status=0
-          for package in ruflet_core ruflet_server ruflet ruflet_rails ruflet_record; do
-            echo "== packages/$package"
-            (
-              cd "packages/$package"
-              [ -f Gemfile.lock ] || bundle lock
-              bundle-audit check --no-update
-            ) || status=1
-          done
-          exit $status

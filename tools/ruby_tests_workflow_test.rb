@@ -13,10 +13,13 @@ require_relative "run_ruby_tests"
 # - .github/workflows/ruby-tests.yml runs every suite with --strict;
 # - a change to any file in a suite's folder (its lib/, Gemfile, Gemfile.lock
 #   and tests), or to anything under tools/, triggers it;
-# - the engine it checks ruflet_core against is pinned to a commit.
+# - the engine it checks ruflet_core against is pinned to a commit;
+# - .github/workflows/dependency-audit.yml audits every package, on a schedule
+#   and on any change to what decides the locked versions.
 class RubyTestsWorkflowTest < Minitest::Test
   ROOT = RufletRubyTests::ROOT
   WORKFLOW = File.join(ROOT, ".github/workflows/ruby-tests.yml")
+  AUDIT = File.join(ROOT, ".github/workflows/dependency-audit.yml")
 
   # Test files no suite runs, and why.
   NOT_RUN = {
@@ -54,7 +57,8 @@ class RubyTestsWorkflowTest < Minitest::Test
     end
     # What the suites load from outside their own folders.
     watched += suite_files("tools")
-    watched += %w[.ruby-version .github/workflows/ruby-tests.yml]
+    # tools/ruby_tests_workflow_test.rb reads both workflows.
+    watched += %w[.ruby-version .github/workflows/ruby-tests.yml .github/workflows/dependency-audit.yml]
     watched.uniq!
 
     assert_operator watched.grep(%r{\Apackages/[^/]+/lib/}).length, :>, 0, "the package suites have lib/ files"
@@ -86,6 +90,33 @@ class RubyTestsWorkflowTest < Minitest::Test
     assert_equal expected.sort, installed.sort, "ruby-tests.yml runs bundle install in each package with a Gemfile"
   end
 
+  # The audit runs on its own schedule, so an advisory published for a version
+  # already locked is reported without failing unrelated changes. A change to
+  # a Gemfile, a lockfile or a gemspec still runs it before it merges.
+  def test_the_dependency_audit_covers_every_package_and_runs_on_a_schedule
+    audit = YAML.safe_load(File.read(AUDIT))
+    packages = Dir.glob("packages/*/Gemfile", base: ROOT).map { |path| File.basename(File.dirname(path)) }
+    audited = scripts(audit).grep(/bundle-audit check/).flat_map do |script|
+      script.scan(/^\s*for package in ([^;\n]+); do$/).flat_map { |(names)| names.split }
+    end
+
+    refute_empty packages
+    assert_equal packages.sort, audited.sort, "dependency-audit.yml checks every package with a Gemfile"
+    refute_empty Array(triggers(audit)["schedule"]), "dependency-audit.yml runs on a schedule"
+
+    deciding = packages.flat_map do |name|
+      dir = "packages/#{name}"
+      ["#{dir}/Gemfile", "#{dir}/Gemfile.lock"] + Dir.glob("*.gemspec", base: File.join(ROOT, dir)).map { |spec| "#{dir}/#{spec}" }
+    end
+    deciding += %w[.ruby-version .github/workflows/dependency-audit.yml]
+    %w[pull_request push].each do |event|
+      paths = triggers(audit).fetch(event).fetch("paths")
+      unmatched = deciding.reject { |file| triggered?(paths, file) }
+
+      assert_empty unmatched, "#{event} paths in dependency-audit.yml miss these"
+    end
+  end
+
   private
 
   def workflow
@@ -98,12 +129,12 @@ class RubyTestsWorkflowTest < Minitest::Test
   end
 
   # YAML 1.1 reads a bare `on:` key as true.
-  def triggers
-    workflow.fetch("on") { workflow.fetch(true) }
+  def triggers(doc = workflow)
+    doc.fetch("on") { doc.fetch(true) }
   end
 
-  def scripts
-    workflow.fetch("jobs").values.flat_map { |job| job.fetch("steps").filter_map { |step| step["run"] } }
+  def scripts(doc = workflow)
+    doc.fetch("jobs").values.flat_map { |job| job.fetch("steps").filter_map { |step| step["run"] } }
   end
 
   # The arguments of each `ruby tools/run_ruby_tests.rb ...` in a run step.
