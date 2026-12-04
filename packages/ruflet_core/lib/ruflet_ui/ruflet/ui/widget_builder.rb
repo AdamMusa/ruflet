@@ -75,6 +75,16 @@ module Ruflet
     # builder's own go (see UI::BlockSlotMethods).
     def block_services = @services
 
+    # A slot block that raises is dropped (see
+    # UI::BlockSlotMethods#run_new_slot_block): the services it built are
+    # taken back. Its controls were built in a nested builder, so none
+    # reached this one.
+    def block_slot_state = @services&.length
+
+    def restore_block_slot_state(length)
+      @services.pop(@services.length - length) if @services && length
+    end
+
     def collect_service(node)
       @services << node if @services && !@services.include?(node)
       node

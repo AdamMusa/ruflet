@@ -640,6 +640,24 @@ module Ruflet
         children
       end
 
+      # A slot block that raises is dropped (see
+      # UI::BlockSlotMethods#run_new_slot_block): the control it was building
+      # (list_view and the other builders with a controls list attach it
+      # before running the block), the ids it used and the services it built
+      # are taken back, so the call builds what it builds without a block.
+      # Its other controls went to that control or a slot list, not here.
+      def block_slot_state
+        target = @stack.empty? ? @roots : @stack.last.children
+        [@seq, @services.length, target, target.length]
+      end
+
+      def restore_block_slot_state(state)
+        seq, services, target, length = state
+        @seq = seq
+        @services.pop(@services.length - services)
+        target.pop(target.length - length)
+      end
+
       def build_widget(type, **props, &block) = control(type.to_s, **props, &block)
       def build_service(type, **props, &block) = service(type.to_s, **props, &block)
 

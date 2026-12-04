@@ -12,7 +12,9 @@ require_relative "test_helper"
 # A control that is pressed (a content slot and an on_click event) never runs
 # its block: `elevated_button(on_click: h) { save }` written as a handler
 # would otherwise run `save` while the page is built. A block beside a slot
-# passed explicitly is not run either, unless it was before #135.
+# passed explicitly is not run either, unless it was before #135. A block the
+# builder dropped before #135 that takes arguments or raises leaves the call
+# as it was without the block.
 class RufletBuilderBlockSlotsTest < Minitest::Test
   # Every child slot a builder's block can fill, by wire key.
   SLOT_KEYS = %w[content controls actions destinations items options tabs rows shapes segments steps slivers header_slivers].freeze
@@ -76,6 +78,16 @@ class RufletBuilderBlockSlotsTest < Minitest::Test
       checked += 1
     end
     assert_operator checked, :>=, 120, "slot builders checked"
+  end
+
+  # built_type cannot build these without children, so the walk would skip
+  # them if it did not pass the two-control block.
+  def test_the_contract_walk_covers_the_builders_that_need_two_children
+    names = slot_builders.map(&:first)
+    %w[
+      cupertino_segmented_button cupertinosegmentedbutton
+      cupertino_sliding_segmented_button cupertinoslidingsegmentedbutton
+    ].each { |name| assert_includes names, name }
   end
 
   def test_pressed_controls_never_run_their_block
@@ -409,10 +421,11 @@ class RufletBuilderBlockSlotsTest < Minitest::Test
   end
 
   # A block written as an event handler builds a generic control for each
-  # method it calls; a type nothing registered is reported once.
+  # method it calls with arguments; a type no Ruby class registers is
+  # reported once, and the warning allows for a Dart-only extension control.
   def test_a_slot_block_that_builds_an_unregistered_control_warns_once
     view = Class.new do
-      def build = Ruflet.dropdown(label: "Color", on_change: ->(_e) {}) { |e| apply_color(e) }
+      def build = Ruflet.dropdown(label: "Color", on_change: ->(_e) {}) { apply_color(@color) }
       def apply_color(_e) = nil
     end
     _out, err = capture_io do
@@ -423,10 +436,185 @@ class RufletBuilderBlockSlotsTest < Minitest::Test
       Ruflet.dropdown { dropdown_option("red") }
     end
 
-    assert_equal 1, err.scan("dropdown's block built `apply_color`, which is not a registered control").size
+    assert_equal 1, err.scan("dropdown's block built `apply_color`, a control type no Ruby class registers").size
     assert_equal 1, err.scan("list_view's block built `refresh_items`").size
     assert_equal 1, err.scan("cupertino_segmented_button's block built `reload_items`").size
+    assert_equal 3, err.scan("expected for a Dart-only extension control").size
     refute_match(/card's block|`text`|`dropdown_option`|`dropdownoption`/, err)
+  end
+
+  # -- Blocks an app wrote before #135 ---------------------------------------
+  #
+  # These builders dropped their block before #135, so an app may pass one
+  # that was never meant to build children. Such a call sends what it sent
+  # then, built as if it had no block.
+
+  def test_a_block_that_takes_arguments_is_not_run
+    ran = []
+    view = Class.new do
+      define_method(:dropdown) { Ruflet.dropdown(label: "Color", on_change: ->(_e) {}) { |e| ran << e; apply_color(e) } }
+      define_method(:search) { Ruflet.search_bar(on_change: ->(_e) {}) { |e| ran << e; filter_results(e.data, limit: 5) } }
+      define_method(:list) { Ruflet.list_view(spacing: 2) { |l| ran << l; l.text("a") } }
+      define_method(:card) { Ruflet.card { ran << it; text("a") } }
+      define_method(:segmented) { Ruflet.cupertino_segmented_button([Ruflet.text("a"), Ruflet.text("b")]) { |*a| ran << a } }
+    end
+    built = {}
+    _out, err = capture_io do
+      %i[dropdown search list card segmented].each { |name| built[name] = view.new.public_send(name) }
+      view.new.dropdown
+    end
+
+    assert_empty ran
+    assert_equal Ruflet.dropdown(label: "Color", on_change: ->(_e) {}).to_patch, built[:dropdown].to_patch
+    assert_equal Ruflet.search_bar(on_change: ->(_e) {}).to_patch, built[:search].to_patch
+    assert_equal Ruflet.list_view(spacing: 2).to_patch, built[:list].to_patch
+    assert_equal Ruflet.card.to_patch, built[:card].to_patch
+    assert_equal %w[a b], built[:segmented].to_patch["controls"].map { |c| c["value"] }
+    %w[dropdown search_bar list_view card].each do |name|
+      assert_equal 1, err.scan("#{name} does not run a block that takes arguments").size, name
+    end
+    assert_match(/cupertino_segmented_button ignores its block because children: was given/, err)
+  end
+
+  def test_a_block_that_raises_is_dropped_and_named_once
+    view = Class.new do
+      def zero_arg = Ruflet.dropdown(label: "Color", on_change: ->(_e) {}) { refresh_colors }
+      def nil_ivar = Ruflet.list_view(spacing: 2) { text("a"); @model.reload }
+      def conversion = Ruflet.card { Integer(@count) }
+      def segmented = Ruflet.cupertino_sliding_segmented_button([Ruflet.text("a"), Ruflet.text("b")])
+      def segmented_block = Ruflet.cupertino_sliding_segmented_button { text("a"); text("b"); refresh_colors }
+      def refresh_colors = nil
+    end
+    built = {}
+    _out, err = capture_io do
+      %i[zero_arg nil_ivar conversion].each { |name| 2.times { built[name] = view.new.public_send(name) } }
+      assert_raises(ArgumentError) { view.new.segmented_block } # needs two children, as without a block
+    end
+
+    assert_equal Ruflet.dropdown(label: "Color", on_change: ->(_e) {}).to_patch, built[:zero_arg].to_patch
+    assert_equal Ruflet.list_view(spacing: 2).to_patch, built[:nil_ivar].to_patch
+    assert_equal Ruflet.card.to_patch, built[:conversion].to_patch
+    assert_equal 1, err.scan(/dropdown ignored its block, which raised NameError: .*refresh_colors/).size
+    assert_equal 1, err.scan(/list_view ignored its block, which raised NoMethodError: .*reload/).size
+    assert_equal 1, err.scan(/card ignored its block, which raised TypeError/).size
+    assert_equal 1, err.scan(/cupertino_sliding_segmented_button ignored its block, which raised NameError/).size
+    assert_match(/\(\S*#{Regexp.escape(File.basename(__FILE__))}:\d+/, err, "the warning names where the block raised")
+  end
+
+  # The services a dropped block built are taken back, and a control it took
+  # from where it was attached goes back there.
+  def test_a_block_that_raises_leaves_the_builder_as_it_was
+    services = []
+    builder = Ruflet::WidgetBuilder.new(services: services)
+    builder.audio(src: "kept.mp3")
+    taken = builder.text("taken")
+    capture_io do
+      builder.card { audio(src: "a.mp3"); container(content: taken); missing_helper }
+      builder.list_view { audio(src: "b.mp3"); container(content: taken); missing_helper }
+      builder.list_view { card { container(content: taken) }; missing_helper } # the card's block ran
+    end
+
+    assert_equal ["kept.mp3"], services.map { |s| s.props["src"] }
+    assert_equal %w[Text Card ListView ListView], builder.children.map(&:wire_type)
+    assert_same taken, builder.children.first
+    assert_same builder.children, taken.dsl_owner
+  end
+
+  # In a DSL app the block runs on the app: what it attached there, the ids
+  # it used and the services it built are put back, so the page is the one
+  # built without the block.
+  def test_a_dsl_app_block_that_raises_leaves_the_app_as_without_it
+    build = lambda do |with_block|
+      app = Ruflet::DSL.app
+      t = app.text("taken")
+      capture_io do
+        app.column do
+          text("before")
+          if with_block
+            list_view(spacing: 2) { text("a"); container(content: t); audio(src: "a.mp3"); missing_helper }
+            card { text("b"); audio(src: "b.mp3"); missing_helper }
+          else
+            list_view(spacing: 2)
+            card
+          end
+          text("after")
+        end
+      end
+      roots = app.instance_variable_get(:@roots)
+      ids = roots.flat_map { |root| [root.id, *root.children.map(&:id)] }
+      [roots.map(&:to_patch), ids, app.instance_variable_get(:@services).size]
+    end
+
+    assert_equal build.call(false), build.call(true)
+  end
+
+  # Only an error from inside the block drops it; one from building the
+  # control itself still raises, as it did without a block.
+  def test_an_error_building_the_control_still_raises
+    _out, err = capture_io do
+      assert_raises(ArgumentError) { Ruflet.bottom_sheet { nil } }
+      assert_raises(ArgumentError) { Ruflet.list_view(unknown_option: 1) { text("x") } }
+      assert_raises(ArgumentError) { Ruflet.expansion_tile { text("x") } } # requires title
+    end
+    refute_match(/ignored its block/, err)
+
+    # bottom_sheet's error is raised in list_view's block, which is dropped.
+    list = nil
+    capture_io { list = Ruflet.list_view { bottom_sheet { nil } } }
+    assert_equal Ruflet.list_view.to_patch, list.to_patch
+  end
+
+  # container and the others ran their block before #135, so they still run
+  # one that takes an argument, and a block that raises still raises.
+  def test_builders_that_ran_their_block_before_still_run_it
+    container = Ruflet.container { |c| c.text("x") }
+    assert_equal "x", container.to_patch["content"]["value"]
+    assert_raises(NameError) { Ruflet.container { missing_helper } }
+    assert_raises(NameError) { Ruflet.column { missing_helper } }
+  end
+
+  # An empty block sends what no block sends: no empty list, no nil content.
+  def test_an_empty_block_sends_what_no_block_sends
+    assert_equal Ruflet.app_bar(title: Ruflet.text("T")).to_patch, Ruflet.app_bar(title: Ruflet.text("T")) {}.to_patch
+    assert_equal Ruflet.dropdown(label: "L").to_patch, Ruflet.dropdown(label: "L") { nil }.to_patch
+    assert_equal Ruflet.card.to_patch, Ruflet.card {}.to_patch
+    assert_equal Ruflet.list_view.to_patch, Ruflet.list_view {}.to_patch
+    refute Ruflet.app_bar {}.to_patch.key?("actions")
+    refute Ruflet.dropdown {}.to_patch.key?("options")
+  end
+
+  # A slot passed with a String key counts as passed.
+  def test_a_slot_passed_with_a_string_key_keeps_the_block_unrun
+    ran = false
+    card = list = nil
+    _out, err = capture_io do
+      card = Ruflet.card("content" => Ruflet.text("given")) { ran = true; text("block") }
+      list = Ruflet.list_view("controls" => [Ruflet.text("given")]) { ran = true; text("block") }
+    end
+
+    refute ran
+    assert_equal "given", card.to_patch["content"]["value"]
+    assert_equal ["given"], list.to_patch["controls"].map { |c| c["value"] }
+    assert_match(/card ignores its block because content: was given/, err)
+    assert_match(/list_view ignores its block because controls: was given/, err)
+  end
+
+  # The two-children builders count children: and controls: as their slot.
+  def test_cupertino_segmented_buttons_keep_passed_children_over_the_block
+    %i[cupertino_segmented_button cupertino_sliding_segmented_button].each do |name|
+      %i[children controls].each do |key|
+        Ruflet::UI::BlockSlots.reset_warnings!
+        ran = false
+        given = -> { { key => [Ruflet.text("a"), Ruflet.text("b")] } }
+        control = nil
+        _out, err = capture_io { control = Ruflet.public_send(name, **given.call) { ran = true; text("x"); text("y") } }
+
+        refute ran, "#{name}(#{key}:)"
+        assert_equal Ruflet.public_send(name, **given.call).to_patch, control.to_patch, "#{name}(#{key}:)"
+        assert_equal %w[a b], control.to_patch["controls"].map { |c| c["value"] }, "#{name}(#{key}:)"
+        assert_match(/#{name} ignores its block because #{key}: was given/, err)
+      end
+    end
   end
 
   def test_floating_action_button_takes_its_content_positionally
@@ -454,6 +642,19 @@ class RufletBuilderBlockSlotsTest < Minitest::Test
       assert_equal 1, err.scan("Column dropped a #{kind} child").size, kind
     end
     refute_match(/NilClass|FalseClass/, err)
+  end
+
+  # The warning is per class: a Row dropping a String still says so after a
+  # Column did.
+  def test_each_class_reports_its_own_dropped_children
+    _out, err = capture_io do
+      Ruflet.column(["a"])
+      Ruflet.row(["b"])
+      Ruflet.row(["c"])
+    end
+
+    assert_equal 1, err.scan("Column dropped a String child").size
+    assert_equal 1, err.scan("Row dropped a String child").size
   end
 
   def test_the_dsl_app_reports_dropped_children_too
@@ -486,14 +687,20 @@ class RufletBuilderBlockSlotsTest < Minitest::Test
     end
   end
 
-  # The control type a builder builds, without building it.
+  # The control type a builder builds, without building it. A builder that
+  # needs two children gets them from the contract block, as the contract
+  # tests build it.
   def built_type(name)
     type = nil
     probe = Ruflet::WidgetBuilder.new
     probe.define_singleton_method(:build_widget) { |t, **| type = t.to_s; raise Probe }
     probe.define_singleton_method(:build_service) { |_t, **| raise Probe }
     args, props = required_for(name)
-    probe.public_send(name, *args, **props)
+    if two_children?(name)
+      probe.public_send(name, *args, **props, &contract_block(name))
+    else
+      probe.public_send(name, *args, **props)
+    end
     nil
   rescue Probe
     type
@@ -510,7 +717,7 @@ class RufletBuilderBlockSlotsTest < Minitest::Test
   # The block the contract tests pass: one control, or two for a builder that
   # needs two children. +on_run+ is called when the block runs.
   def contract_block(name, &on_run)
-    second = TWO_CHILDREN.any? { |key| key == name || key.delete("_") == name }
+    second = two_children?(name)
     proc do
       on_run&.call
       text("from block")
@@ -528,9 +735,13 @@ class RufletBuilderBlockSlotsTest < Minitest::Test
   # A fresh control (or list of them) to pass in +key+ explicitly.
   def given_value(name, key)
     return Ruflet.text("given") if key == "content"
-    return [Ruflet.text("given"), Ruflet.text("given 2")] if TWO_CHILDREN.any? { |k| k == name || k.delete("_") == name }
+    return [Ruflet.text("given"), Ruflet.text("given 2")] if two_children?(name)
 
     [Ruflet.text("given")]
+  end
+
+  def two_children?(name)
+    TWO_CHILDREN.any? { |key| key == name || key.delete("_") == name }
   end
 
   def required_for(name)

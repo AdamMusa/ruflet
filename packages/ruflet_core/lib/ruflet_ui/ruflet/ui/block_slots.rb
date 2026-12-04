@@ -23,6 +23,11 @@ module Ruflet
     # actions) never runs its block. `elevated_button(on_click: h) { save }`
     # read as a handler would run `save` while building the page, so its
     # block is reported once and ignored, as it always was.
+    #
+    # The other builders that dropped their block before #135 run it now,
+    # but an app written then may pass one that was never meant to build
+    # children. Such a call keeps sending what it sent before (see
+    # BlockSlotMethods#run_new_slot_block).
     module BlockSlots
       @warned = {}
 
@@ -65,6 +70,12 @@ module Ruflet
       # itself instead (see App#block_slot_children).
       def block_services = nil
 
+      # What a slot block can change in this builder before it raises, so
+      # run_new_slot_block can put it back. WidgetBuilder and Ruflet::DSL::App
+      # say what they hold; a builder that holds nothing keeps nothing.
+      def block_slot_state = nil
+      def restore_block_slot_state(_state) = nil
+
       def block_slot_given?(props, slot)
         !(props[slot].nil? && props[slot.to_s].nil?)
       end
@@ -91,6 +102,68 @@ module Ruflet
         also if also && block_slot_given?(props, also)
       end
 
+      # The builders that dropped their block before #135 run it now. An app
+      # written then may pass one that was never meant to build children: an
+      # event handler (`dropdown(on_change: h) { |e| apply(e) }`), or code
+      # that only works where it was written (`{ refresh_colors }` calls a
+      # method of the view, which the builder does not have). Such a call
+      # keeps sending what it sent then:
+      #
+      # - A block that takes arguments is not run. A builder's block is given
+      #   nothing it can use, so one that names a parameter is a handler.
+      # - A block that raises is dropped. The services it built, the
+      #   controls it took from where they were attached (PropControls
+      #   reclaim) and, in a DSL app, the controls and ids it added are put
+      #   back; a warning names the error once; and the call sends what it
+      #   sends without a block. Other code the block ran before it raised
+      #   (a method it called, a variable it set) is not undone.
+      #
+      # Yields the proc to run in place of +block+ and returns what the yield
+      # returns, or nil when the call should be built without its block.
+      def run_new_slot_block(name, block)
+        unless block.arity.zero?
+          BlockSlots.warn_once(
+            "arguments:#{name}",
+            "#{name} does not run a block that takes arguments: a builder's block builds its children and is given nothing; pass an event handler as an on_*: argument"
+          )
+          return nil
+        end
+
+        state = block_slot_state
+        inside = false
+        guarded = proc do
+          inside = true
+          result = instance_exec(&block)
+          inside = false
+          result
+        end
+        journal = PropControls.begin_reclaims
+        undone = false
+        begin
+          yield guarded
+        rescue StandardError => error
+          raise unless inside
+
+          PropControls.end_reclaims(journal, undo: true)
+          undone = true
+          restore_block_slot_state(state)
+          warn_block_raised(name, error)
+          nil
+        ensure
+          PropControls.end_reclaims(journal, undo: false) unless undone
+        end
+      end
+
+      def warn_block_raised(name, error)
+        trace = error.backtrace || []
+        where = trace.find { |line| !line.include?("/lib/ruflet_ui") } || trace.first
+        BlockSlots.warn_once(
+          "raised:#{name}:#{error.class}:#{where}",
+          "#{name} ignored its block, which raised #{error.class}: #{error.message}#{" (#{where})" if where}; " \
+          "#{name} is built as it was before it read its block (a builder's block builds its children; pass event handlers as on_*: arguments)"
+        )
+      end
+
       def warn_block_beside_slot(name, slot)
         BlockSlots.warn_once(
           "given:#{name}",
@@ -100,8 +173,10 @@ module Ruflet
 
       # A builder block turns a method it does not know into a generic
       # control, so a block written as an event handler
-      # (`dropdown(on_change: h) { |e| apply(e) }`) builds one for each call
-      # in it. A control type nothing registered is reported once.
+      # (`dropdown(on_change: h) { apply(@color) }`) builds one for each call
+      # in it. A control type no Ruby class registers is reported once. A
+      # Dart-only extension control is built that way on purpose, so the
+      # warning says that case is fine.
       def warn_unregistered_block_controls(name, controls)
         controls.each do |control|
           type = control.type.to_s
@@ -109,14 +184,16 @@ module Ruflet
 
           BlockSlots.warn_once(
             "unregistered:#{name}:#{type}",
-            "#{name}'s block built `#{type}`, which is not a registered control: a builder's block builds its children; pass event handlers as on_*: arguments"
+            "#{name}'s block built `#{type}`, a control type no Ruby class registers. " \
+            "That is expected for a Dart-only extension control; if the call was meant to run on an event, pass it as an on_*: handler instead"
           )
         end
       end
 
       # Puts the controls +block+ builds into +slot+ of +props+ and returns
-      # +props+. +name+ is the helper, for warnings.
-      def fill_block_slot(name, slot, props, block)
+      # +props+. +name+ is the helper, for warnings. +legacy+ is set for the
+      # builders that ran their block before #135, which still always do.
+      def fill_block_slot(name, slot, props, block, legacy: false)
         return props unless block
 
         if block_slot_given?(props, slot)
@@ -124,7 +201,14 @@ module Ruflet
           return props
         end
 
-        children = block_slot_children(block)
+        children =
+          if legacy
+            block_slot_children(block)
+          else
+            run_new_slot_block(name, block) { |guarded| block_slot_children(guarded) }
+          end
+        return props if children.nil?
+
         warn_unregistered_block_controls(name, children)
         return props if children.empty?
 
@@ -142,8 +226,8 @@ module Ruflet
         props
       end
 
-      def build_with_block_slot(type, name, slot, props, block)
-        build_widget(type, **fill_block_slot(name, slot, props, block))
+      def build_with_block_slot(type, name, slot, props, block, legacy: false)
+        build_widget(type, **fill_block_slot(name, slot, props, block, legacy: legacy))
       end
 
       # list_view, expansion_tile, page_view, search_bar and the other
@@ -161,7 +245,9 @@ module Ruflet
           return build_widget(type, **props)
         end
 
-        control = build_widget(type, **props, &block)
+        control = run_new_slot_block(name, block) { |guarded| build_widget(type, **props, &guarded) }
+        return build_widget(type, **props) if control.nil?
+
         warn_unregistered_block_controls(name, control.children)
         control
       end
@@ -174,7 +260,7 @@ module Ruflet
       def build_with_legacy_block_slot(type, name, slot, props, block)
         return build_widget(type, **props, &block) if block && block_slot_given?(props, slot)
 
-        build_with_block_slot(type, name, slot, props, block)
+        build_with_block_slot(type, name, slot, props, block, legacy: true)
       end
 
       # The block of a control that is pressed is never run (see BlockSlots).
@@ -200,7 +286,9 @@ module Ruflet
           return children
         end
 
-        controls = block_slot_children(block)
+        controls = run_new_slot_block(name, block) { |guarded| block_slot_children(guarded) }
+        return children if controls.nil?
+
         warn_unregistered_block_controls(name, controls)
         controls
       end
