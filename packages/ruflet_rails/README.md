@@ -381,6 +381,9 @@ Ruflet::Rails.native_shell(
 )
 ```
 
+List each origin in full. Wildcards such as `https://*.myapp.com` are not
+supported and raise `ArgumentError`.
+
 The shell checks nothing when `start_url` has no `http(s)` origin it can read
 and no `trusted_origins:` are given. Examples are a `file:` URL, or a host
 written in Unicode; write such a host in its ASCII `xn--` form.

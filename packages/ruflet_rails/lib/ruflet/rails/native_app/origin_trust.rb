@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "ipaddr"
 require "securerandom"
 
 module Ruflet
@@ -60,9 +61,10 @@ module Ruflet
         origins.concat(start_origin_variants(start)) if start
         Array(extra).each do |entry|
           origin = origin_of(entry)
-          unless origin
+          if origin.nil? || origin[1].include?("*")
             raise ArgumentError,
-                  "trusted_origins: #{entry.inspect} is not an http(s) origin such as \"https://auth.example.com\""
+                  "trusted_origins: #{entry.inspect} is not an http(s) origin such as \"https://auth.example.com\" " \
+                  "(list each origin; wildcards are not supported)"
           end
 
           origins << origin
@@ -103,7 +105,8 @@ module Ruflet
       # path, query or fragment holds something URI.parse rejects but a WebView
       # reports as is (a second #, [ ], |, a lone %). A host that is not plain
       # ASCII (percent-encoded, Unicode) has no origin here; WebViews report
-      # the hosts they load in ASCII.
+      # the hosts they load in ASCII. An IP address host is read in the form
+      # the WebView reports it (127.1 is 127.0.0.1, [0:0:0:0:0:0:0:1] is [::1]).
       def origin_of(url)
         match = URL_AUTHORITY.match(url_text(url))
         return nil unless match
@@ -117,7 +120,69 @@ module Ruflet
         port = host_port[2].to_s.empty? ? default_port(scheme) : host_port[2].to_i
         return nil if port > 65_535
 
-        [scheme, host_port[1].downcase, port]
+        host = canonical_host(host_port[1].downcase)
+        host && [scheme, host, port]
+      end
+
+      # The host as a WebView (the WHATWG URL parser) spells it: an IPv6
+      # address compressed, an IPv4 address in four decimal parts; nil for an
+      # address it would refuse. Other hosts are returned as given.
+      def canonical_host(host)
+        return canonical_ipv6(host[1..-2]) if host.start_with?("[")
+
+        labels = host.split(".", -1)
+        labels.pop if labels.length > 1 && labels.last.empty?
+        return host unless labels.last.match?(/\A(\d+|0x\h*)\z/)
+
+        canonical_ipv4(labels)
+      end
+
+      def canonical_ipv6(text)
+        address = IPAddr.new(text)
+        return nil unless address.ipv6?
+
+        groups = 8.times.map { |i| (address.to_i >> (112 - (16 * i))) & 0xffff }
+        parts = groups.map { |group| group.to_s(16) }
+        start, length = longest_zero_run(groups)
+        return "[#{parts.join(":")}]" if length < 2
+
+        "[#{parts[0, start].join(":")}::#{parts[(start + length)..].join(":")}]"
+      rescue IPAddr::Error
+        nil
+      end
+
+      def longest_zero_run(groups)
+        best = [0, 0]
+        start = nil
+        (groups + [1]).each_with_index do |group, index|
+          if group.zero?
+            start ||= index
+          elsif start
+            best = [start, index - start] if index - start > best[1]
+            start = nil
+          end
+        end
+        best
+      end
+
+      def canonical_ipv4(labels)
+        return nil if labels.length > 4
+
+        numbers = labels.map { |label| ipv4_number(label) }
+        return nil if numbers.any?(&:nil?) || numbers[0..-2].any? { |number| number > 255 }
+        return nil if numbers.last >= 256**(5 - numbers.length)
+
+        value = numbers.last
+        numbers[0..-2].each_with_index { |number, index| value += number * (256**(3 - index)) }
+        [24, 16, 8, 0].map { |shift| (value >> shift) & 255 }.join(".")
+      end
+
+      def ipv4_number(label)
+        case label
+        when /\A0[xX](\h*)\z/ then Regexp.last_match(1).to_i(16)
+        when /\A0([0-7]+)\z/ then Regexp.last_match(1).to_i(8)
+        when /\A(0|[1-9]\d*)\z/ then label.to_i
+        end
       end
 
       # The URL as a WebView parses it: ASCII tabs and newlines are dropped

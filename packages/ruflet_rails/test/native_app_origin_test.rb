@@ -163,6 +163,18 @@ class RufletNativeAppOriginTest < Minitest::Test
     assert_none @page.views.last.props["drawer"], "the drawer is cleared, as the adapter's absent report did"
   end
 
+  def test_foreign_page_loses_the_previous_pages_rail
+    start
+    visit("#{APP}/inbox")
+    log(%(ruflet:rail:#{JSON.generate({ "items" => [{ "label" => "A", "icon" => "home", "url" => "/a" },
+                                                    { "label" => "B", "icon" => "settings", "url" => "/b" }] })}))
+    refute_nil find(@page.views.last, "navigationrail")
+
+    quietly { visit("#{OTHER}/article") }
+
+    assert_none find(@page.views.last, "navigationrail"), "the rail is cleared, as the adapter's absent report did"
+  end
+
   def test_foreign_page_cannot_make_the_app_page_post_from_a_sheet_it_opened
     start(start_url: "#{APP}/dashboard")
     visit("#{APP}/posts/1")
@@ -221,6 +233,22 @@ class RufletNativeAppOriginTest < Minitest::Test
 
     refute_sent "attacker-text"
     assert_equal true, sheet.props["open"], "the line was dropped, not deferred to the sheet closing"
+  end
+
+  def test_sheet_back_on_an_own_page_after_a_foreign_one_gets_the_adapter
+    start
+    action({ "action" => "sheet", "url" => "#{APP}/connect" })
+    visit("#{APP}/connect", webview: sheet_webview)
+    quietly { visit("https://provider.example/oauth", webview: sheet_webview) }
+    @sent.clear
+    visit("#{APP}/connect/callback", webview: sheet_webview)
+
+    assert_equal 1, scripts.length
+    assert_includes scripts.first, Ruflet::Rails::NativeApp.html_adapter_js(sheet: true),
+                    "the own callback page in the sheet gets the sheet adapter inside the probe"
+    answer_probe(webview: sheet_webview)
+    action({ "component" => "clipboard", "text" => "sheet-back", "close" => false }, webview: sheet_webview)
+    assert_sent "sheet-back"
   end
 
   def test_sheet_webview_subscribes_to_url_change_to_see_redirects
@@ -662,6 +690,41 @@ class RufletNativeAppOriginTest < Minitest::Test
   def test_invalid_trusted_origin_is_rejected
     error = assert_raises(ArgumentError) { start(trusted_origins: ["auth.myapp.com"]) }
     assert_includes error.message, "auth.myapp.com"
+  end
+
+  def test_wildcard_trusted_origin_is_rejected
+    error = assert_raises(ArgumentError) { start(trusted_origins: ["https://*.myapp.com"]) }
+    assert_includes error.message, "wildcards are not supported"
+  end
+
+  def test_start_url_host_is_compared_case_insensitively
+    start(start_url: "HTTPS://MyApp.COM/dashboard")
+    @sent.clear
+    visit("#{APP}/dashboard")
+    action({ "component" => "clipboard", "text" => "mixed-case" })
+
+    assert_sent "mixed-case"
+    assert_equal [Ruflet::Rails::NativeApp.html_adapter_js], scripts
+  end
+
+  # The WebView reports an IP address host in its canonical form.
+  def test_ip_address_start_url_matches_the_form_the_webview_reports
+    { "http://127.1:3000/" => "http://127.0.0.1:3000",
+      "http://0x7f.0.0.1:3000/" => "http://127.0.0.1:3000",
+      "http://[0:0:0:0:0:0:0:1]:3000/" => "http://[::1]:3000",
+      "http://[2001:DB8:0:0:1:0:0:1]/" => "http://[2001:db8::1:0:0:1]" }.each do |start_url, origin|
+      setup
+      start(start_url: start_url)
+      @sent.clear
+      visit("#{origin}/x")
+      action({ "component" => "clipboard", "text" => "ip-#{start_url}" })
+      assert_sent "ip-#{start_url}", "#{start_url} trusts its own pages, reported as #{origin}"
+      assert_equal [Ruflet::Rails::NativeApp.html_adapter_js], scripts
+
+      quietly { visit("#{OTHER}/x") }
+      visit("#{origin}/back")
+      assert_includes scripts.last, %(o === "#{origin}"), "the probe spells the origin as window.location does"
+    end
   end
 
   # --- unchanged for the app's own pages ----------------------------------
