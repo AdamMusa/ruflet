@@ -64,9 +64,10 @@ class RufletRailsLocalServerReconnectTest < Minitest::Test
   end
 
   # The register reply mounts the containers, so page.snack_bar= patches
-  # container 5 at once. A prop set on the snack bar after that, before the
-  # block's first view patch, must still reach the client, as it did inside
-  # that view patch before.
+  # container 5 at once, adding the snack bar to the client's list. A prop
+  # set on the snack bar after that, before the block's first view patch,
+  # must still reach the client, as it did inside that view patch before:
+  # it goes out as a patch to the snack bar.
   def test_a_snack_bar_opened_after_snack_bar_assignment_in_the_app_block_reaches_the_client
     server = Ruflet::Rails::Protocol::LocalServer.new(session_registry: @registry) do |page|
       snack_bar = Ruflet.snack_bar(Ruflet.text("Welcome back"))
@@ -78,10 +79,29 @@ class RufletRailsLocalServerReconnectTest < Minitest::Test
     server.send(:on_register_client, ws, { "session_id" => "native-session", "page" => { "route" => "/" } })
 
     patches = ws.sent.drop(1).map { |_action, payload| payload }
-    assert_equal [5, 1, 5], patches.map { |payload| payload["id"] }
-    last_op = patches.last["patch"][1]
-    assert_equal "controls", last_op[2]
-    assert_equal [["SnackBar", true]], last_op[3].map { |control| [control["_c"], control["open"]] }
+    add_op = patches.first["patch"][1]
+    assert_equal [1, 1, 0, "SnackBar"], [*add_op[0, 3], add_op[3]["_c"]]
+    snack_bar_id = add_op[3]["_i"]
+    assert_equal [5, 1, snack_bar_id], patches.map { |payload| payload["id"] }
+    assert_equal [[0], [0, 0, "open", true]], patches.last["patch"]
+  end
+
+  # page.services << control sends nothing; before the containers moved
+  # into the register reply, the block's first view patch carried the
+  # service inside _services. It must still reach the client.
+  def test_a_service_added_in_the_app_block_reaches_the_client
+    server = Ruflet::Rails::Protocol::LocalServer.new(session_registry: @registry) do |page|
+      page.services << Ruflet::UI::ControlFactory.build("clipboard")
+      page.add(Ruflet.text("body"))
+    end
+    ws = Socket.new("socket-1")
+    server.send(:on_register_client, ws, { "session_id" => "native-session", "page" => { "route" => "/" } })
+
+    patches = ws.sent.drop(1).map { |_action, payload| payload }
+    assert_equal [1, 4], patches.map { |payload| payload["id"] }
+    op = patches.last["patch"][1]
+    assert_equal "_services", op[2]
+    assert_equal ["Clipboard"], op[3].map { |control| control["_c"] }
   end
 
   def test_a_dialog_shown_after_a_fresh_reconnect_patches_the_same_container

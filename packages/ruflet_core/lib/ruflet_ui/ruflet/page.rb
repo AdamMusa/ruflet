@@ -447,6 +447,9 @@ module Ruflet
       @dialogs_container_mounted = true
       @services_container_mounted = true
       @containers_await_view_patch = true
+      # The client's dialogs list is now the one sent here, so later dialog
+      # changes go out as list operations (see dialogs_list_changes).
+      record_published_dialogs!
       capture_published_control_tree!(@overlay_container)
       capture_published_control_tree!(@services_container)
       capture_published_control_tree!(@dialogs_container)
@@ -2292,10 +2295,12 @@ module Ruflet
       @dialogs_container_mounted = true if @dialogs_container.wire_id
       @services_container_mounted = true if @services_container.wire_id
       record_published_dialogs! if dialogs_sent
-      capture_published_wire_state!
+      # Before the snapshot below: the dialogs flush diffs the container's
+      # controls and its list against what the client was last sent.
       push_overlay_update! if stale_overlay
       push_services_update! if stale_services
       push_dialogs_update! if stale_dialogs
+      capture_published_wire_state!
     end
 
     # Whether +container+ went to the client in a register reply's

@@ -15,8 +15,10 @@ class ReconnectContainersTest < Minitest::Test
   # (packages/ruflet/lib/src/models/control.dart): the register reply's
   # page_patch is merged with Control.update, which keeps a control whose
   # _i matches and builds a new one otherwise; a patch_control replace op
-  # always builds new controls. Patches reach a control through the id
-  # index, which the newest control with that id owns.
+  # always builds new controls, and so does an add op (1) into a list the
+  # patch's first entry names; remove (2) and move (3) ops keep them.
+  # Patches reach a control through the id index, which the newest control
+  # with that id owns.
   class Client
     Node = Struct.new(:id, :type, :props)
 
@@ -36,13 +38,33 @@ class ReconnectContainersTest < Minitest::Test
         node = @index[payload["id"]]
         return unless node
 
-        payload["patch"][1..].each do |op, _node_index, key, value|
-          node.props[key] = build(value) if op.zero?
-        end
+        apply(node, payload["patch"])
       end
     end
 
     private
+
+    def apply(node, patch)
+      targets = {}
+      collect_targets(node, patch.first, targets)
+      patch[1..].each do |op|
+        target = targets.fetch(op[1])
+        case op[0]
+        when 0 then target.props[op[2]] = build(op[3])
+        when 1 then target.insert(op[2], build(op[3]))
+        when 2 then target.delete_at(op[2])
+        when 3 then targets.fetch(op[3]).insert(op[4], target.delete_at(op[2]))
+        else raise "unknown patch operation #{op.inspect}"
+        end
+      end
+    end
+
+    # The patch's first entry: [index, { key => [index, ...] }], naming the
+    # control (index 0) and the lists below it that later ops address.
+    def collect_targets(target, tree, targets)
+      targets[tree[0]] = target
+      (tree[1] || {}).each { |key, subtree| collect_targets(target.props.fetch(key), subtree, targets) }
+    end
 
     def merge(node, map)
       map.each do |key, value|
