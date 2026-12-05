@@ -32,7 +32,8 @@ release. Each PR's description has its exact before/after.
   `on_end_reached` on scrollables and View (#43, #45, #52),
   `keyboard_dismiss_behavior` (#49), animated ListView/Column children (#53),
   client-synced state readers such as `event.control.value` (#71), Flet's
-  `confirm_pop`, `confirm_dismiss`, drawer and focus methods (#150).
+  `confirm_pop`, `confirm_dismiss`, drawer and focus methods (#150), the iOS
+  sheet keywords on `cupertino_bottom_sheet` (#33).
 - **CLI**: `ruflet help <command>` and usage errors for bad flags (#78), path
   flags resolved against the project (#79), a warning when the template lacks a
   control, service or extension the app uses, with `--strict` to fail instead
@@ -65,8 +66,9 @@ in it.
 
 - Bad flags exit 64 with the command's usage instead of an uncaught
   `OptionParser` error, or instead of being ignored (`new`, `install`,
-  `doctor`, `version`). `-d` still means `--desktop`; select a device with
-  `--device ID` or `--device=ID` (#78).
+  `doctor`, `version`). `-d` still means `--desktop`; `ruflet install
+  --device=ID` selects a device (`ruflet run --device` is not supported yet)
+  (#78).
 - Path-valued Flutter flags (`--dart-define-from-file`,
   `--export-options-plist`, `--split-debug-info`, `-o`/`--output`, ...) are
   resolved against the project instead of `build/client` (#79).
