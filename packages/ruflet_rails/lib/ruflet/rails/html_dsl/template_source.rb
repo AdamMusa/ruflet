@@ -130,6 +130,7 @@ module Ruflet
           # ones) are what a screen reaches for as readily as the DSL's tags.
           helpers = screen[:controller].try(:_helpers)
           view.extend(helpers) if helpers
+          bridge_helper_methods(view, screen[:controller], controller)
 
           # Partials still go through view.render (that is how a template asks
           # for one), and each announces itself to the log subscriber. A screen
@@ -137,6 +138,36 @@ module Ruflet
           # every tap into the log. Nothing here is a request; there is nothing
           # for that line to tell anyone.
           silence_view_logging { template_for_render(prefix, action).render(view, {}) }
+        end
+
+        # `helper_method :current_user` puts a `current_user` into the
+        # controller's helpers module that calls `controller.current_user`.
+        # The view here has no controller (nothing here is a request, and a
+        # controller would switch on request-bound helpers such as
+        # protect_against_forgery? and the authenticity token), so that call
+        # raised NoMethodError on nil. Each declared helper method is sent to
+        # the screen's controller instead, the instance that ran the action,
+        # and the view's `controller` stays nil.
+        def bridge_helper_methods(view, klass, controller)
+          names = klass.respond_to?(:_helper_methods) ? Array(klass._helper_methods) : []
+          return if names.empty?
+
+          view.instance_variable_set(:@_ruflet_screen_controller, controller)
+          view.extend(self.class.helper_method_bridge(names))
+        end
+
+        # One module per list of names, for the life of the process: a screen
+        # re-renders on every tap, and the module only reads the ivar above.
+        def self.helper_method_bridge(names)
+          key = names.map(&:to_s).uniq.freeze
+          @helper_method_bridges ||= {}
+          @helper_method_bridges[key] ||= Module.new do
+            key.each do |name|
+              define_method(name) do |*args, **kwargs, &block|
+                @_ruflet_screen_controller.send(name, *args, **kwargs, &block)
+              end
+            end
+          end
         end
 
         # Per-thread, so a concurrent web request keeps its own logging.
