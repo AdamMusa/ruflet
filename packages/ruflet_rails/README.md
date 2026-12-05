@@ -72,6 +72,35 @@ end
 every origin without a warning; it is also the only way to accept
 `Origin: null`, which `file://` pages and sandboxed iframes send.
 
+### Session resume
+
+A Flutter web client stores its session id and sends it when it reconnects,
+and the endpoint gives it back the same Page. A duplicated browser tab copies
+that id too, so before resuming, the endpoint pings the socket that owns the
+session. If that socket answers, the newcomer gets its own session. If it is
+closed or does not answer in time, the reconnecting client resumes the Page.
+Both settings are runtime only and are not written to `ruflet.yaml`:
+
+```ruby
+Ruflet::Rails.configure do |config|
+  # Seconds to wait for the owner's pong (default 1.0). nil or 0 skips the
+  # ping: a socket that presents the id resumes the session (if the guard
+  # below, when set, allows it).
+  config.session_resume_probe_timeout = 1.0
+
+  # Optional. Called before a resume with the Rack env of the request that
+  # owns the session and the env of the request asking for it. A falsy
+  # result, or an error, gives the new client a fresh session.
+  config.session_resume_guard = lambda do |original_env, new_env|
+    user_id = ->(env) { ActionDispatch::Request.new(env).session[:user_id] }
+    user_id.call(original_env) == user_id.call(new_env)
+  end
+end
+```
+
+The owner's pong is read between its messages, so while its handler runs
+longer than the timeout, a newcomer with its id still resumes the session.
+
 ## Build native clients from Rails
 
 Uses the same native build pipeline as `ruflet build`:
@@ -359,6 +388,49 @@ Ruflet.run do |page|
   )
 end
 ```
+
+### Which pages may drive the shell
+
+Only pages on a trusted origin can drive the native shell. The trusted origins
+are `start_url`'s origin, its `https` form when `start_url` is `http`, and its
+`www`/bare-domain twin. A page from any other origin still loads in the
+WebView, but the shell ignores its `data-ruflet-*` declarations and actions
+and logs one line for each one it drops. Examples are an external site the user
+followed a link to, or an OAuth provider. Over such a page the shell clears the
+AppBar, drawer and rail, as it does over a page without Ruflet markup.
+
+If the app serves its own pages from another origin as well, such as a
+separate sign-in host, list that origin:
+
+```ruby
+Ruflet::Rails.native_shell(
+  page,
+  start_url: "https://myapp.com",
+  trusted_origins: ["https://auth.myapp.com"]
+)
+```
+
+List each origin in full. Wildcards such as `https://*.myapp.com` are not
+supported and raise `ArgumentError`.
+
+The shell checks nothing when `start_url` has no `http(s)` origin it can read
+and no `trusted_origins:` are given. Examples are a `file:` URL, or a host
+written in Unicode; write such a host in its ASCII `xn--` form.
+
+The same rule covers sheets, which check the page in the sheet itself.
+Request actions (`component: "request"`, or the `post`/`put`/`patch`/`delete`
+modes) only run against `http(s)` URLs on a trusted origin, and only inside a
+page on a trusted origin.
+
+After the WebView shows a page from another origin, the app's next page counts
+once the shell has checked it, a moment after it finishes loading. Lines it logs
+before that check are dropped. A line logged while a navigation to another
+origin is still loading is dropped too.
+
+Iframes are not covered. The WebView forwards the console lines of every frame
+in a page without saying which frame logged them. So an iframe from another
+origin inside one of the app's own pages can still drive the shell. Only embed
+iframes you trust in the pages the shell shows.
 
 ### Crossing web and native from HTML
 
