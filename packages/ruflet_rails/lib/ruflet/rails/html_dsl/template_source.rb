@@ -142,18 +142,29 @@ module Ruflet
 
         # `helper_method :current_user` puts a `current_user` into the
         # controller's helpers module that calls `controller.current_user`.
-        # The view here has no controller (nothing here is a request, and a
-        # controller would switch on request-bound helpers such as
-        # protect_against_forgery? and the authenticity token), so that call
-        # raised NoMethodError on nil. Each declared helper method is sent to
-        # the screen's controller instead, the instance that ran the action,
-        # and the view's `controller` stays nil.
+        # The view here has no controller (nothing here is a request), so that
+        # call raised NoMethodError on nil. Each helper method the app's own
+        # controllers declare is sent to the screen's controller instead, the
+        # instance that ran the action, and the view's `controller` stays nil.
+        #
+        # The ones declared on ActionController::Base itself (Rails' cookies,
+        # flash, CSRF and CSP helpers, and any a gem adds there) are left out:
+        # they read the request, which a screen does not have, and they stay
+        # exactly as they were.
         def bridge_helper_methods(view, klass, controller)
           names = klass.respond_to?(:_helper_methods) ? Array(klass._helper_methods) : []
+          framework = framework_helper_methods(klass)
+          names = names.reject { |name| framework.include?(name.to_s) }
           return if names.empty?
 
           view.instance_variable_set(:@_ruflet_screen_controller, controller)
           view.extend(self.class.helper_method_bridge(names))
+        end
+
+        def framework_helper_methods(klass)
+          return [] unless defined?(::ActionController::Base) && klass.is_a?(Class) && klass < ::ActionController::Base
+
+          Array(::ActionController::Base._helper_methods).map(&:to_s)
         end
 
         # One module per list of names, for the life of the process: a screen

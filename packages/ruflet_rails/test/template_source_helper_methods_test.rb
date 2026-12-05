@@ -42,10 +42,53 @@ class RufletRailsTemplateSourceHelperMethodsTest < Minitest::Test
     assert_equal "<text>plain Shop</text>", @result["plain"]
   end
 
-  # Not a request: the view keeps no controller, so request-bound helpers
-  # (protect_against_forgery?, the authenticity token) are unchanged.
+  # Not a request: the view keeps no controller.
   def test_the_view_still_has_no_controller
     assert_equal "<text>controller nil</text>", @result["context"]
+  end
+
+  # Each screen reaches the controller that ran its own action, also when two
+  # controllers take turns in one session.
+  def test_two_controllers_in_one_session_each_reach_their_own
+    assert_equal "<text>who native native-state</text>", @result["who_native"]
+    assert_equal "<text>who plain plain-state</text>", @result["who_plain"]
+    assert_equal "<text>who native native-state</text>", @result["who_native_again"]
+  end
+
+  # The helper methods Rails declares on ActionController::Base read the
+  # request. They are not sent to the screen's controller, so each screen
+  # renders, or fails, exactly as it did before #152, with forgery protection
+  # on or off.
+  FAILS_ON_NIL = {
+    "form_with" => "protect_against_forgery?",
+    "button_to" => "protect_against_forgery?",
+    "csrf_meta_tags" => "protect_against_forgery?",
+    "protect_against_forgery" => "protect_against_forgery?",
+    "form_authenticity_token" => "form_authenticity_token",
+    "notice" => "notice",
+    "alert" => "alert",
+    "cookies" => "cookies",
+    "content_security_policy" => "content_security_policy?",
+    "content_security_policy_nonce" => "content_security_policy_nonce"
+  }.freeze
+
+  RENDERS = {
+    "form_with_no_token" => '<form action="/x" accept-charset="UTF-8" method="post">' \
+                            '<input type="text" name="name" id="name" /></form>',
+    "cache" => "<text>cached</text>",
+    "dsl_form" => %(<form action="/signup" method="post"><text-field name='e'></text-field></form>)
+  }.freeze
+
+  %w[protected unprotected].each do |mode|
+    define_method("test_rails_request_helpers_are_unchanged_with_forgery_protection_#{mode}") do
+      screens = @result["framework_#{mode}"]
+      assert_equal (FAILS_ON_NIL.keys + RENDERS.keys).sort, screens.keys.sort
+      FAILS_ON_NIL.each do |screen, helper|
+        assert_match(/Screen failed.*undefined method (?:&#39;|`)#{Regexp.escape(helper)}(?:&#39;|') for nil/,
+                     screens[screen], "#{screen} (#{mode})")
+      end
+      RENDERS.each { |screen, markup| assert_equal markup, screens[screen], "#{screen} (#{mode})" }
+    end
   end
 
   def self.result

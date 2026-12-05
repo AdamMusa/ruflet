@@ -52,11 +52,14 @@ write("config/routes.rb", "Rails.application.routes.draw { }\n")
 write("app/controllers/application_controller.rb", <<~RUBY)
   class ApplicationController < ActionController::Base
     # Declared on the parent: every screen controller inherits it.
-    helper_method :app_name
+    helper_method :app_name, :owner
 
     private
 
     def app_name = "Shop"
+
+    # Reads the state of whichever controller it is called on.
+    def owner = "\#{controller_name} \#{@owner}"
   end
 RUBY
 write("app/controllers/native_controller.rb", <<~RUBY)
@@ -68,6 +71,10 @@ write("app/controllers/native_controller.rb", <<~RUBY)
     end
 
     def context; end
+
+    def who
+      @owner = "native-state"
+    end
 
     def visit
       session[:visits] = session[:visits].to_i + 1
@@ -102,13 +109,44 @@ write("app/views/native/_badge.html.erb", "<text>badge <%= current_name %></text
 # they did before helper methods reached the controller.
 write("app/views/native/context.html.erb", "<text>controller <%= controller.inspect %></text>\n")
 write("app/views/native/visit.html.erb", "<text>visits <%= visits %></text>\n")
+write("app/views/native/who.html.erb", "<text>who <%= owner %></text>\n")
 # A controller with no helper_method of its own still gets the inherited one.
 write("app/controllers/plain_controller.rb", <<~RUBY)
   class PlainController < ApplicationController
     def show; end
+
+    def who
+      @owner = "plain-state"
+    end
   end
 RUBY
 write("app/views/plain/show.html.erb", "<text>plain <%= app_name %></text>\n")
+write("app/views/plain/who.html.erb", "<text>who <%= owner %></text>\n")
+
+# The helper methods Rails itself declares on ActionController::Base (CSRF,
+# flash, cookies, CSP) need a request, which a screen does not have. They must
+# behave exactly as before helper methods reached the controller: the screens
+# that call one directly or through form_with/button_to/csrf_meta_tags fail as
+# they did, and the rest render as they did.
+FRAMEWORK_SCREENS = {
+  "form_with" => "<%= form_with url: '/x' do |f| %><%= f.text_field :name %><% end %>",
+  "form_with_no_token" => "<%= form_with url: '/x', authenticity_token: false do |f| %><%= f.text_field :name %><% end %>",
+  "button_to" => "<%= button_to 'Go', '/x' %>",
+  "csrf_meta_tags" => "<%= csrf_meta_tags %>",
+  "form_authenticity_token" => "<text><%= form_authenticity_token %></text>",
+  "protect_against_forgery" => "<text><%= protect_against_forgery?.inspect %></text>",
+  "notice" => "<text><%= notice.inspect %></text>",
+  "alert" => "<text><%= alert.inspect %></text>",
+  "cookies" => "<text><%= cookies.inspect %></text>",
+  "content_security_policy" => "<text><%= content_security_policy?.inspect %></text>",
+  "content_security_policy_nonce" => "<text><%= content_security_policy_nonce.inspect %></text>",
+  "cache" => "<% cache 'k' do %><text>cached</text><% end %>",
+  "dsl_form" => "<%= form action: '/signup' do %><text-field name='e'></text-field><% end %>"
+}.freeze
+write("app/controllers/forms_controller.rb",
+      "class FormsController < ApplicationController\n" +
+      FRAMEWORK_SCREENS.keys.map { |name| "  def #{name}; end\n" }.join + "end\n")
+FRAMEWORK_SCREENS.each { |name, body| write("app/views/forms/#{name}.html.erb", body + "\n") }
 
 class HelperMethodsApp < Rails::Application
   config.load_defaults "#{Rails::VERSION::MAJOR}.#{Rails::VERSION::MINOR}"
@@ -136,6 +174,18 @@ result["visit_1"] = fetch.call("/native/visit")
 result["visit_2"] = fetch.call("/native/visit")
 result["context"] = fetch.call("/native/context")
 result["plain"] = fetch.call("/plain")
+# Two controllers in one session: each screen's helper method reads the
+# controller that ran that screen's action.
+result["who_native"] = fetch.call("/native/who")
+result["who_plain"] = fetch.call("/plain/who")
+result["who_native_again"] = fetch.call("/native/who")
+# With forgery protection on (the default) and off (the test-env default).
+[true, false].each do |protect|
+  ActionController::Base.allow_forgery_protection = protect
+  forms = Ruflet::Rails::HtmlDsl::TemplateSource.new
+  result["framework_#{protect ? "protected" : "unprotected"}"] =
+    FRAMEWORK_SCREENS.keys.to_h { |name| [name, forms.fetch("/forms/#{name}").body.to_s.gsub(/\s+/, " ").strip] }
+end
 # A second session builds its own controller: its helper methods must reach
 # that controller, not the first session's.
 result["second_session_visit"] = Ruflet::Rails::HtmlDsl::TemplateSource.new.fetch("/native/visit").body.to_s.strip
