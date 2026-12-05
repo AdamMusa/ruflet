@@ -16,6 +16,10 @@ module Ruflet
       # carries it.
       OPAQUE_PROP_KEYS = { "data" => true }.freeze
 
+      # Per thread, as BuildScope: the open records of what reclaim took,
+      # innermost last (see begin_reclaims).
+      JOURNALS = :ruflet_prop_controls_journals
+
       module_function
 
       # Appends +control+ to +list+ as an implicit DSL child and remembers the
@@ -51,7 +55,41 @@ module Ruflet
           control.dsl_owner = nil
           index = owner.rindex { |child| child.equal?(control) }
           owner.delete_at(index) if index
+          journals = Thread.current[JOURNALS]
+          journals.last << [owner, index, control] if journals && !journals.empty?
         end
+      end
+
+      # Starts recording what reclaim takes, so a slot block that raises can
+      # put it back (UI::BlockSlotMethods#run_new_slot_block). Returns the
+      # record to pass to end_reclaims.
+      def begin_reclaims
+        thread = Thread.current
+        journals = thread[JOURNALS]
+        if journals.nil?
+          journals = []
+          thread[JOURNALS] = journals
+        end
+        journal = []
+        journals.push(journal)
+        journal
+      end
+
+      # Ends +journal+. With +undo+, every control reclaim took while it was
+      # open goes back where it was, last taken first. Otherwise an enclosing
+      # record takes its entries, so undoing that one puts them back too.
+      def end_reclaims(journal, undo:)
+        journals = Thread.current[JOURNALS]
+        journals.pop if journals && journals.last.equal?(journal)
+        if undo
+          journal.reverse_each do |owner, index, control|
+            owner.insert(index, control) if index
+            control.dsl_owner = owner
+          end
+        elsif journals && !journals.empty?
+          journals.last.concat(journal)
+        end
+        journal.clear
       end
 
       # Ends implicit ownership when the block that filled +list+ returns:
