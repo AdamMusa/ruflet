@@ -6,6 +6,7 @@ require "thread"
 
 require "ruflet_core"
 require_relative "server/in_process_connection"
+require_relative "server/session_id"
 require_relative "server/wire_codec"
 require_relative "server/web_socket_connection"
 require_relative "server/origin_policy"
@@ -550,6 +551,11 @@ module Ruflet
         end
       end
     rescue StandardError => e
+      # A client that hung up mid-response (the `ruflet run` boot probe, a
+      # browser cancelling a request) is not a server error, and has no
+      # socket left to send a 500 on.
+      return if disconnect_error?(e)
+
       warn "http error: #{e.class}: #{e.message}"
       write_http_response(socket, 500, "text/plain", "server error")
     end
@@ -972,14 +978,7 @@ module Ruflet
     end
 
     def pseudo_uuid
-      rnd = (rand(0..0xffff) << 16) | rand(0..0xffff)
-      "%08x-%04x-%04x-%04x-%012x" % [
-        rnd,
-        rand(0..0xffff),
-        rand(0..0xffff),
-        rand(0..0xffff),
-        (rand(0..0xffff) << 32) | (rand(0..0xffff) << 16) | rand(0..0xffff)
-      ]
+      Ruflet::SessionId.generate
     end
   end
 end
