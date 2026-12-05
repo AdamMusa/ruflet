@@ -267,6 +267,29 @@ class RufletServerInputLimitsTest < Minitest::Test
     assert_equal 1, second.scan("RUFLET_MAX_CONNECTIONS=1").size
   end
 
+  # Each lingering refusal gives its slot back when its linger ends, so
+  # after MAX_LINGERING_REFUSALS of them a later 503 still lingers instead
+  # of closing at once (which could reset the connection and lose the 503).
+  def test_lingering_refusal_slots_are_returned_when_the_linger_ends
+    server = Ruflet::Server.new(host: "127.0.0.1", port: 0) { |_page| nil }
+    linger = lambda do
+      pair = UNIXSocket.pair
+      @clients.concat(pair)
+      server.send(:linger_then_close, pair.first)
+      pair
+    end
+
+    first = Array.new(Ruflet::Server::MAX_LINGERING_REFUSALS) { linger.call }
+    wait_until(Ruflet::Server::REFUSED_LINGER_SECONDS + REPLY_WAIT) { first.all? { |server_side, _| server_side.closed? } }
+    assert first.all? { |server_side, _| server_side.closed? }, "precondition: every lingering refusal closed"
+
+    server_side, = linger.call
+    sleep Ruflet::Server::REFUSED_LINGER_SECONDS / 2
+    refute server_side.closed?, "a refusal after the first #{Ruflet::Server::MAX_LINGERING_REFUSALS} closed at once instead of lingering"
+    wait_until { server_side.closed? }
+    assert server_side.closed?, "the lingering refusal was never closed"
+  end
+
   def test_connections_are_unlimited_without_ruflet_max_connections
     server = start_server
     Array.new(30) { connect(server) }

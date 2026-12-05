@@ -159,6 +159,53 @@ class RufletWebSocketConnectionLimitsTest < Minitest::Test
     end
   end
 
+  # A value with a unit is not a whole number: "16MB" must not become a
+  # 16-byte limit, and a value with a fraction must not be truncated.
+  def test_a_ruflet_max_message_bytes_with_a_unit_or_fraction_keeps_the_default
+    ["16MB", "16 MiB", "1e6", "2048.5", "0x800"].each do |raw|
+      with_env("RUFLET_MAX_MESSAGE_BYTES" => raw) do
+        _out, err = capture_io do
+          connection = Ruflet::WebSocketConnection.new(StringIO.new(frame(0x2, "x" * 100)))
+          assert_equal Ruflet::ServerLimits::DEFAULT_MAX_MESSAGE_BYTES, connection.max_message_bytes, raw
+          assert_equal "x" * 100, connection.read_message, raw
+        end
+
+        assert_includes err, "RUFLET_MAX_MESSAGE_BYTES=#{raw.inspect}"
+      end
+    end
+  end
+
+  # ruflet_rails' session takeover check (#121) pings the socket that owns a
+  # session; the pong is read by that connection's read_message loop. It must
+  # be recorded wherever it arrives: before a message, in the middle of a
+  # fragmented one, and on a connection with a small message limit.
+  def test_a_pong_is_recorded_before_and_inside_a_fragmented_message
+    [nil, 64].each do |limit|
+      server_io, client_io = UNIXSocket.pair
+      connection = Ruflet::WebSocketConnection.new(server_io, max_message_bytes: limit)
+      reader = Thread.new { [connection.read_message, connection.read_message] }
+
+      first = Thread.new { connection.ping(timeout: 5) }
+      token = read_server_frame(client_io)
+      client_io.write(frame(0xA, token, mask: MASK))
+      assert_equal true, first.value, "pong before a message (limit #{limit.inspect})"
+
+      client_io.write(frame(0x2, "one", mask: MASK))
+      client_io.write(frame(0x2, "par", fin: false, mask: MASK))
+      second = Thread.new { connection.ping(timeout: 5) }
+      token = read_server_frame(client_io)
+      client_io.write(frame(0xA, token, mask: MASK))
+      assert_equal true, second.value, "pong inside a fragmented message (limit #{limit.inspect})"
+      client_io.write(frame(0x0, "ts", mask: MASK))
+
+      assert reader.join(5), "read_message did not return"
+      assert_equal %w[one parts], reader.value
+    ensure
+      [client_io, server_io].each { |io| io&.close unless io&.closed? }
+      reader&.join(1)
+    end
+  end
+
   # A limit of 0 would refuse every message, so 0 and negative values are
   # ignored like any other invalid value.
   def test_zero_or_negative_ruflet_max_message_bytes_keeps_the_default
@@ -225,6 +272,12 @@ class RufletWebSocketConnectionLimitsTest < Minitest::Test
 
   def thread_cpu
     Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID)
+  end
+
+  # The payload of the next (unmasked, short) frame the server sent.
+  def read_server_frame(io)
+    header = io.read(2)
+    io.read(header.getbyte(1) & 0x7f)
   end
 
   def reference_unmask(payload, mask)
