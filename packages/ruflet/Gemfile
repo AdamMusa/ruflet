@@ -28,4 +28,9 @@ group :test do
   # compat_goldens_test checks the generator stub against real railties 8.1+
   # (the line the stub follows), and skips that check without it.
   gem "railties", ">= 8.1"
+
+  # build_project_path_names_test parses the generated AndroidManifest.xml with
+  # REXML. rexml is a bundled gem, not a default one, so it has to be listed to
+  # load under this Gemfile.
+  gem "rexml"
 end
