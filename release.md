@@ -68,10 +68,23 @@ Build and test every target included in a release, then attach archives using
 the filenames expected by the update pipeline.
 
 Publish the versioned GitHub client release before publishing the matching
-`ruflet` gem. For Ruflet `VERSION`, the client release tag must be `vVERSION`
-or `VERSION`; stable CLI installs never fall back to `latest` or a prebuild
-channel. Development channels such as `prebuild-main` must be selected
-explicitly with `RUFLET_CLIENT_CHANNEL`.
+`ruflet` gem. The client release tag must be `vVERSION` or `VERSION`.
+
+`ruflet run --web`/`--desktop` and `ruflet update` install the first of these
+releases that has the client archive they need
+(`fetch_release_for_version` in `packages/ruflet/lib/ruflet/cli/run_command.rb`):
+
+1. The channel named by `RUFLET_CLIENT_CHANNEL`, which defaults to
+   `prebuild-main`, once its manifest is uploaded. `RUFLET_CLIENT_CHANNEL=stable`
+   skips this step.
+2. The release tagged `vVERSION`, then `VERSION`.
+3. The repository's latest release.
+
+So by default every push to `main` that refreshes `prebuild-main` changes the
+client that installed CLIs download, whatever their version. A missing
+`vVERSION` release does not fail a run: it falls back to the next release in
+the list. With `RUFLET_CLIENT_CHANNEL=stable`, a missing `vVERSION` release
+falls back to `latest`, which may be an older client.
 
 Verify at minimum:
 
