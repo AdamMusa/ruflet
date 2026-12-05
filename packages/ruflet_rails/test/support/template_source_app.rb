@@ -70,7 +70,10 @@ write("app/controllers/native_controller.rb", <<~RUBY)
       redirect_to "/native/counter"
     end
 
+    # Counts its visits in a global, which survives code reloading, so the
+    # test can check where the redirect limit cut the loop off.
     def loop_forever
+      $loop_forever_visits = $loop_forever_visits.to_i + 1
       redirect_to "/native/loop_forever"
     end
 
@@ -135,6 +138,7 @@ result["increment_2"] = fetch.call("/native/counter/increment")
 result["redirect"] = fetch.call("/native/go_counter")
 result["other_controller"] = fetch.call("/profile")
 result["redirect_loop"] = fetch.call("/native/loop_forever")
+result["redirect_loop_visits"] = $loop_forever_visits
 result["render_other"] = fetch.call("/native/summary")
 result["path_param"] = fetch.call("/native/device/camera")
 result["form_params"] = fetch.call("/native/greet", { "name" => "Grace" })

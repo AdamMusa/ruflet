@@ -126,7 +126,8 @@ class RubyTestsWorkflowTest < Minitest::Test
   # advisory, after refreshing the advisory database. Run its script the way
   # GitHub runs a `run:` step (bash -eo pipefail) in a copy of the package
   # layout, with stand-in `bundle-audit` and `bundle` commands that log each
-  # call; the stand-in check fails in the package named by AUDIT_FAILS.
+  # call; the stand-in check fails in the package named by AUDIT_FAILS, and the
+  # stand-in update fails when AUDIT_FAILS is "update".
   def test_the_dependency_audit_step_fails_when_any_package_has_an_advisory
     packages = Dir.glob("packages/*/Gemfile", base: ROOT).map { |path| File.basename(File.dirname(path)) }.sort
     locked = packages.select { |name| File.file?(File.join(ROOT, "packages", name, "Gemfile.lock")) }
@@ -145,6 +146,11 @@ class RubyTestsWorkflowTest < Minitest::Test
       assert_equal packages, result[:calls].grep(/\Acheck /).map { |call| call.split.last }.sort,
                    "the other packages are still checked after #{failing} fails"
     end
+
+    # Checking against a database that could not be refreshed would pass a
+    # lock with an advisory published since the last update.
+    stale = run_audit_step(packages, locked, fails: "update")
+    refute stale[:status].success?, "a failed advisory database update fails the audit:\n#{stale[:output]}"
   end
 
   private
@@ -160,7 +166,10 @@ class RubyTestsWorkflowTest < Minitest::Test
         FileUtils.mkdir_p(File.join(dir, "packages", name))
         File.write(File.join(dir, "packages", name, "Gemfile.lock"), "") if locked.include?(name)
       end
-      { "bundle-audit" => 'exit 1 if ARGV.first == "check" && File.basename(Dir.pwd) == ENV["AUDIT_FAILS"]',
+      { "bundle-audit" => <<~'RUBY',
+          exit 1 if ARGV.first == "check" && File.basename(Dir.pwd) == ENV["AUDIT_FAILS"]
+          exit 1 if ARGV.first == "update" && ENV["AUDIT_FAILS"] == "update"
+        RUBY
         "bundle" => "" }.each do |command, body|
         File.write(File.join(bin, command), <<~STUB)
           #!#{RbConfig.ruby}

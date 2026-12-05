@@ -23,4 +23,9 @@ group :test do
   # wire_codec_contract_test checks the codec against this independent
   # MessagePack implementation, and skips those checks without it.
   gem "msgpack"
+
+  # server_input_limits_test builds a WebSocket handshake key with Base64.
+  # base64 is a bundled gem, not a default one, so it has to be listed to load
+  # under this Gemfile.
+  gem "base64"
 end

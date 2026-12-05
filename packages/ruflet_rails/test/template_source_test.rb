@@ -48,6 +48,8 @@ class RufletRailsTemplateSourceTest < Minitest::Test
 
     assert_includes body, "<h3>Screen failed</h3>"
     assert_includes body, "Too many redirects from /native/loop_forever"
+    assert_equal 6, @result["redirect_loop_visits"],
+                 "the first visit and MAX_REDIRECTS (5) followed redirects, then the error screen"
   end
 
   def test_render_names_the_template_and_the_action_keeps_its_ivars

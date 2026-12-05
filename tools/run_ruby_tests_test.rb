@@ -159,7 +159,8 @@ class RunRubyTestsTest < Minitest::Test
   # A per-file suite with a Gemfile (ruflet_core, ruflet_server, ruflet) runs
   # each file with -rbundler/setup, so it loads the gems that Gemfile locks and
   # not whatever is installed globally. A stand-in bundler/setup on RUBYLIB
-  # records that it was loaded and which Gemfile it was given.
+  # records that it was loaded and which Gemfile it was given, so a plain suite
+  # that loads it shows up even without a BUNDLE_GEMFILE.
   BUNDLER_SETUP_PROBE = <<~RUBY
     puts "bundler/setup: \#{$run_ruby_tests_bundler_setup || "not loaded"}"
     puts "1 runs, 1 assertions, 0 failures, 0 errors, 0 skips"
@@ -169,7 +170,7 @@ class RunRubyTestsTest < Minitest::Test
     Dir.mktmpdir("run-ruby-tests-bundled") do |dir|
       stub = File.join(dir, "stub")
       FileUtils.mkdir_p(File.join(stub, "bundler"))
-      File.write(File.join(stub, "bundler", "setup.rb"), "$run_ruby_tests_bundler_setup = ENV[\"BUNDLE_GEMFILE\"]\n")
+      File.write(File.join(stub, "bundler", "setup.rb"), "$run_ruby_tests_bundler_setup = ENV[\"BUNDLE_GEMFILE\"] || \"loaded without BUNDLE_GEMFILE\"\n")
       suites = %w[bundled plain].map do |name|
         suite_dir = File.join(dir, name)
         FileUtils.mkdir_p(File.join(suite_dir, "test"))
