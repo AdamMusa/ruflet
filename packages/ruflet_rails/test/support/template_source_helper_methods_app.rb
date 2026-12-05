@@ -143,10 +143,13 @@ FRAMEWORK_SCREENS = {
   "cache" => "<% cache 'k' do %><text>cached</text><% end %>",
   "dsl_form" => "<%= form action: '/signup' do %><text-field name='e'></text-field><% end %>"
 }.freeze
+# Each action is named "use_<helper>", not after the helper: an action named
+# `notice`, `alert` or `cookies` would be the Base method of that name, which
+# some Rails versions then do not route as a screen ("No screen for ...").
 write("app/controllers/forms_controller.rb",
       "class FormsController < ApplicationController\n" +
-      FRAMEWORK_SCREENS.keys.map { |name| "  def #{name}; end\n" }.join + "end\n")
-FRAMEWORK_SCREENS.each { |name, body| write("app/views/forms/#{name}.html.erb", body + "\n") }
+      FRAMEWORK_SCREENS.keys.map { |name| "  def use_#{name}; end\n" }.join + "end\n")
+FRAMEWORK_SCREENS.each { |name, body| write("app/views/forms/use_#{name}.html.erb", body + "\n") }
 
 class HelperMethodsApp < Rails::Application
   config.load_defaults "#{Rails::VERSION::MAJOR}.#{Rails::VERSION::MINOR}"
@@ -184,7 +187,7 @@ result["who_native_again"] = fetch.call("/native/who")
   ActionController::Base.allow_forgery_protection = protect
   forms = Ruflet::Rails::HtmlDsl::TemplateSource.new
   result["framework_#{protect ? "protected" : "unprotected"}"] =
-    FRAMEWORK_SCREENS.keys.to_h { |name| [name, forms.fetch("/forms/#{name}").body.to_s.gsub(/\s+/, " ").strip] }
+    FRAMEWORK_SCREENS.keys.to_h { |name| [name, forms.fetch("/forms/use_#{name}").body.to_s.gsub(/\s+/, " ").strip] }
 end
 # A second session builds its own controller: its helper methods must reach
 # that controller, not the first session's.
