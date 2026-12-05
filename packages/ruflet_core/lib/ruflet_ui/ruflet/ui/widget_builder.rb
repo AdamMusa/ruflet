@@ -45,7 +45,11 @@ module Ruflet
 
       if prop_children
         Array(prop_children).each do |child|
-          node.children << child if child.is_a?(Control)
+          if child.is_a?(Control)
+            node.children << child
+          else
+            UI::BlockSlots.dropped_child(node.wire_type, child)
+          end
         end
       end
 
@@ -66,6 +70,23 @@ module Ruflet
     end
 
     private
+
+    # Services built in a slot block (card { audio(...) }) go where this
+    # builder's own go (see UI::BlockSlotMethods).
+    def block_services = @services
+
+    # A slot block that raises is dropped (see
+    # UI::BlockSlotMethods#run_new_slot_block): the services it built are
+    # taken back. Its controls were built in a nested builder, so none
+    # reached this one.
+    def block_slot_state = @services&.length
+
+    # One pop at a time: the embedded VM's Array#pop takes no count.
+    def restore_block_slot_state(length)
+      return unless @services && length
+
+      @services.pop while @services.length > length
+    end
 
     def collect_service(node)
       @services << node if @services && !@services.include?(node)

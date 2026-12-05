@@ -117,10 +117,16 @@
                     {
                       "_c": "Button",
                       "_i": "#21",
-                      "alignment": "center",
+                      "alignment": {
+                        "x": 0.0,
+                        "y": 0.0
+                      },
                       "autofocus": false,
                       "border_radius": {
-                        "all": 8.0
+                        "top_left": 8.0,
+                        "top_right": 8.0,
+                        "bottom_left": 8.0,
+                        "bottom_right": 8.0
                       },
                       "content": "Add",
                       "icon": 65604,

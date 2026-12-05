@@ -137,6 +137,103 @@ class RufletProtocolEndpointTest < Minitest::Test
     server_io&.close rescue nil
   end
 
+  def test_ruflet_max_connections_answers_503_past_the_cap_and_frees_slots_on_close
+    previous = ENV["RUFLET_MAX_CONNECTIONS"]
+    ENV["RUFLET_MAX_CONNECTIONS"] = "1"
+    runner = Ruflet::Rails::Protocol::Runner.new { |page| page.title = "Capped" }
+    endpoint = runner.build_endpoint(path: "/ws")
+    first_server, first_client = UNIXSocket.pair
+
+    assert_equal(-1, endpoint.call(hijack_env(first_server)).first)
+    read_http_response(first_client)
+
+    second_server, second_client = UNIXSocket.pair
+    status, headers, body = endpoint.call(hijack_env(second_server))
+    assert_equal 503, status
+    assert_equal "5", headers["retry-after"]
+    assert_equal ["Ruflet connection limit reached"], body
+
+    first_client.close
+    third_server, third_client = UNIXSocket.pair
+    status = nil
+    deadline = Time.now + 5
+    loop do
+      status = endpoint.call(hijack_env(third_server)).first
+      break if status == -1 || Time.now > deadline
+
+      sleep 0.02
+    end
+    assert_equal(-1, status, "the slot frees once the first socket closes")
+  ensure
+    ENV["RUFLET_MAX_CONNECTIONS"] = previous
+    [first_client, second_server, second_client, third_server, third_client].each { |io| io&.close rescue nil }
+  end
+
+  # A closed socket gives back exactly its own slot. Were it released twice,
+  # the second release would free the slot of a socket that is still open,
+  # and one socket more than the cap would be admitted.
+  def test_a_closed_socket_frees_only_its_own_slot_under_ruflet_max_connections
+    previous = ENV["RUFLET_MAX_CONNECTIONS"]
+    ENV["RUFLET_MAX_CONNECTIONS"] = "2"
+    runner = Ruflet::Rails::Protocol::Runner.new { |page| page.title = "Capped" }
+    endpoint = runner.build_endpoint(path: "/ws")
+    pairs = Array.new(4) { UNIXSocket.pair }
+    (a_server, a_client), (b_server, b_client), (c_server, c_client), (d_server, _d_client) = pairs
+
+    assert_equal(-1, endpoint.call(hijack_env(a_server)).first)
+    read_http_response(a_client)
+    assert_equal(-1, endpoint.call(hijack_env(b_server)).first)
+    read_http_response(b_client)
+
+    a_client.close
+    status = nil
+    deadline = Time.now + 5
+    loop do
+      status = endpoint.call(hijack_env(c_server)).first
+      break if status == -1 || Time.now > deadline
+
+      sleep 0.02
+    end
+    assert_equal(-1, status, "the slot frees once the first socket closes")
+    read_http_response(c_client)
+    sleep 0.2
+
+    assert_equal 503, endpoint.call(hijack_env(d_server)).first, "a third socket was admitted while two are open"
+  ensure
+    ENV["RUFLET_MAX_CONNECTIONS"] = previous
+    pairs&.each { |pair| pair.each { |io| io.close rescue nil } }
+  end
+
+  # A hijack that raises or yields no IO must not keep the reserved slot.
+  def test_a_failed_hijack_frees_its_slot_under_ruflet_max_connections
+    previous = ENV["RUFLET_MAX_CONNECTIONS"]
+    ENV["RUFLET_MAX_CONNECTIONS"] = "1"
+    runner = Ruflet::Rails::Protocol::Runner.new { |page| page.title = "Capped" }
+    endpoint = runner.build_endpoint(path: "/ws")
+
+    raising = hijack_env(nil).merge("rack.hijack" => -> { raise IOError, "hijack failed" })
+    assert_equal 500, endpoint.call(raising).first
+    assert_equal 400, endpoint.call(hijack_env(nil)).first
+
+    server_io, client_io = UNIXSocket.pair
+    assert_equal(-1, endpoint.call(hijack_env(server_io)).first, "a failed hijack kept its slot")
+  ensure
+    ENV["RUFLET_MAX_CONNECTIONS"] = previous
+    [server_io, client_io].each { |io| io&.close rescue nil }
+  end
+
+  def test_connections_are_not_capped_without_ruflet_max_connections
+    runner = Ruflet::Rails::Protocol::Runner.new { |page| page.title = "Open" }
+    endpoint = runner.build_endpoint(path: "/ws")
+    pairs = Array.new(5) { UNIXSocket.pair }
+
+    statuses = pairs.map { |server_io, _client| endpoint.call(hijack_env(server_io)).first }
+
+    assert_equal [-1] * 5, statuses
+  ensure
+    pairs&.each { |pair| pair.each { |io| io.close rescue nil } }
+  end
+
   private
 
   # The next frame, or nil when none arrives in time or the server closed
