@@ -2,6 +2,10 @@
 
 require "minitest/autorun"
 require "yaml"
+require "tmpdir"
+require "fileutils"
+require "open3"
+require "rbconfig"
 require_relative "run_ruby_tests"
 
 # CI used to run only three packages' tests and tools/mruby_patches_test.rb.
@@ -15,7 +19,8 @@ require_relative "run_ruby_tests"
 #   and tests), or to anything under tools/, triggers it;
 # - the engine it checks ruflet_core against is pinned to a commit;
 # - .github/workflows/dependency-audit.yml audits every package, on a schedule
-#   and on any change to what decides the locked versions.
+#   and on any change to what decides the locked versions, and fails when any
+#   package has an advisory.
 class RubyTestsWorkflowTest < Minitest::Test
   ROOT = RufletRubyTests::ROOT
   WORKFLOW = File.join(ROOT, ".github/workflows/ruby-tests.yml")
@@ -117,7 +122,62 @@ class RubyTestsWorkflowTest < Minitest::Test
     end
   end
 
+  # The audit step itself has to fail the run when any package has an
+  # advisory, after refreshing the advisory database. Run its script the way
+  # GitHub runs a `run:` step (bash -eo pipefail) in a copy of the package
+  # layout, with stand-in `bundle-audit` and `bundle` commands that log each
+  # call; the stand-in check fails in the package named by AUDIT_FAILS.
+  def test_the_dependency_audit_step_fails_when_any_package_has_an_advisory
+    packages = Dir.glob("packages/*/Gemfile", base: ROOT).map { |path| File.basename(File.dirname(path)) }.sort
+    locked = packages.select { |name| File.file?(File.join(ROOT, "packages", name, "Gemfile.lock")) }
+
+    clean = run_audit_step(packages, locked, fails: nil)
+    assert clean[:status].success?, "the audit passes when every package is clean:\n#{clean[:output]}"
+    assert_equal "update", clean[:calls].first, "the audit refreshes the advisory database before checking"
+    assert_equal packages, clean[:calls].grep(/\Acheck --no-update in /).map { |call| call.split.last }.sort,
+                 "the audit runs `bundle-audit check --no-update` in every package"
+    assert_equal (packages - locked).sort, clean[:calls].grep(/\Alock in /).map { |call| call.split.last }.sort,
+                 "the audit resolves a lock only where none is committed"
+
+    packages.each do |failing|
+      result = run_audit_step(packages, locked, fails: failing)
+      refute result[:status].success?, "an advisory in #{failing} fails the audit:\n#{result[:output]}"
+      assert_equal packages, result[:calls].grep(/\Acheck /).map { |call| call.split.last }.sort,
+                   "the other packages are still checked after #{failing} fails"
+    end
+  end
+
   private
+
+  def run_audit_step(packages, locked, fails:)
+    script = scripts(YAML.safe_load(File.read(AUDIT))).find { |run| run.include?("bundle-audit check") }
+    refute_nil script, "dependency-audit.yml has a step that runs bundle-audit check"
+    Dir.mktmpdir("dependency-audit") do |dir|
+      bin = File.join(dir, "bin")
+      log = File.join(dir, "calls.log")
+      FileUtils.mkdir_p(bin)
+      packages.each do |name|
+        FileUtils.mkdir_p(File.join(dir, "packages", name))
+        File.write(File.join(dir, "packages", name, "Gemfile.lock"), "") if locked.include?(name)
+      end
+      { "bundle-audit" => 'exit 1 if ARGV.first == "check" && File.basename(Dir.pwd) == ENV["AUDIT_FAILS"]',
+        "bundle" => "" }.each do |command, body|
+        File.write(File.join(bin, command), <<~STUB)
+          #!#{RbConfig.ruby}
+          File.open(#{log.inspect}, "a") { |file| file.puts [*ARGV, "in", File.basename(Dir.pwd)].join(" ") }
+          #{body}
+        STUB
+        File.chmod(0o755, File.join(bin, command))
+      end
+      File.write(File.join(dir, "step.sh"), script)
+      env = { "PATH" => [bin, ENV.fetch("PATH")].join(File::PATH_SEPARATOR), "AUDIT_FAILS" => fails.to_s }
+      output, status = Open3.capture2e(env, "bash", "--noprofile", "--norc", "-eo", "pipefail", "step.sh", chdir: dir)
+      calls = File.file?(log) ? File.readlines(log, chomp: true) : []
+      # `bundle-audit update` runs at the repository root.
+      calls = calls.map { |call| call == "update in #{File.basename(dir)}" ? "update" : call }
+      { status: status, output: output, calls: calls }
+    end
+  end
 
   def workflow
     @workflow ||= YAML.safe_load(File.read(WORKFLOW))

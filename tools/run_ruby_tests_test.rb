@@ -156,6 +156,38 @@ class RunRubyTestsTest < Minitest::Test
     assert run_files({ "a_test.rb" => UNNAMED_SKIP }, strict: false).success?
   end
 
+  # A per-file suite with a Gemfile (ruflet_core, ruflet_server, ruflet) runs
+  # each file with -rbundler/setup, so it loads the gems that Gemfile locks and
+  # not whatever is installed globally. A stand-in bundler/setup on RUBYLIB
+  # records that it was loaded and which Gemfile it was given.
+  BUNDLER_SETUP_PROBE = <<~RUBY
+    puts "bundler/setup: \#{$run_ruby_tests_bundler_setup || "not loaded"}"
+    puts "1 runs, 1 assertions, 0 failures, 0 errors, 0 skips"
+  RUBY
+
+  def test_a_per_file_suite_with_a_gemfile_runs_each_file_under_it
+    Dir.mktmpdir("run-ruby-tests-bundled") do |dir|
+      stub = File.join(dir, "stub")
+      FileUtils.mkdir_p(File.join(stub, "bundler"))
+      File.write(File.join(stub, "bundler", "setup.rb"), "$run_ruby_tests_bundler_setup = ENV[\"BUNDLE_GEMFILE\"]\n")
+      suites = %w[bundled plain].map do |name|
+        suite_dir = File.join(dir, name)
+        FileUtils.mkdir_p(File.join(suite_dir, "test"))
+        File.write(File.join(suite_dir, "test", "a_test.rb"), BUNDLER_SETUP_PROBE)
+        File.write(File.join(suite_dir, "Gemfile"), "") if name == "bundled"
+        RufletRubyTests::Suite.new(name: name, dir: suite_dir, pattern: "test/*_test.rb")
+      end
+      @out = StringIO.new
+      runner = RufletRubyTests::Runner.new(suites, strict: true, out: @out, allowed: {})
+      with_env("RUBYLIB" => stub, "RUBYOPT" => nil, "BUNDLE_GEMFILE" => nil) { runner.run }
+
+      assert runner.success?, @out.string
+      bundled, plain = runner.runs
+      assert_includes bundled.output, "bundler/setup: #{File.join(dir, "bundled", "Gemfile")}"
+      assert_includes plain.output, "bundler/setup: not loaded"
+    end
+  end
+
   # ruflet_rails and ruflet_record run `bundle exec rake test` in their own
   # folder, under their own Gemfile, with --show-skips passed through TESTOPTS.
   # A stand-in `bundle` on PATH records how it was called and prints what a
@@ -215,6 +247,15 @@ class RunRubyTestsTest < Minitest::Test
     yield
   ensure
     ENV["PATH"] = previous
+  end
+
+  # Sets (or, with nil, removes) each variable for the block.
+  def with_env(vars)
+    previous = vars.keys.to_h { |key| [key, ENV.fetch(key, nil)] }
+    vars.each { |key, value| ENV[key] = value }
+    yield
+  ensure
+    previous.each { |key, value| ENV[key] = value }
   end
 
   def run_files(files, strict: true, allowed: {})
