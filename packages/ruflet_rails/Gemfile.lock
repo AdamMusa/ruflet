@@ -1,28 +1,28 @@
 PATH
   remote: ../ruflet_core
   specs:
-    ruflet_core (0.0.23)
+    ruflet_core (0.0.24)
 
 PATH
   remote: ../ruflet_server
   specs:
-    ruflet_server (0.0.23)
-      ruflet_core (= 0.0.23)
+    ruflet_server (0.0.24)
+      ruflet_core (= 0.0.24)
 
 PATH
   remote: ../ruflet
   specs:
-    ruflet (0.0.23)
+    ruflet (0.0.24)
       rqrcode (~> 2.2)
 
 PATH
   remote: .
   specs:
-    ruflet_rails (0.0.23)
+    ruflet_rails (0.0.24)
       rails (>= 7.0)
-      ruflet (>= 0.0.23)
-      ruflet_core (>= 0.0.23)
-      ruflet_server (>= 0.0.23)
+      ruflet (>= 0.0.24)
+      ruflet_core (>= 0.0.24)
+      ruflet_server (>= 0.0.24)
 
 GEM
   remote: https://rubygems.org/
@@ -328,10 +328,10 @@ CHECKSUMS
   reline (0.6.3) sha256=1198b04973565b36ec0f11542ab3f5cfeeec34823f4e54cebde90968092b1835
   rqrcode (2.2.0) sha256=23eea88bb44c7ee6d6cab9354d08c287f7ebcdc6112e1fe7bcc2d010d1ffefc1
   rqrcode_core (1.2.0) sha256=cf4989dc82d24e2877984738c4ee569308625fed2a810960f1b02d68d0308d1a
-  ruflet (0.0.23)
-  ruflet_core (0.0.23)
-  ruflet_rails (0.0.23)
-  ruflet_server (0.0.23)
+  ruflet (0.0.24)
+  ruflet_core (0.0.24)
+  ruflet_rails (0.0.24)
+  ruflet_server (0.0.24)
   securerandom (0.4.1) sha256=cc5193d414a4341b6e225f0cb4446aceca8e50d5e1888743fac16987638ea0b1
   sqlite3 (2.10.2-aarch64-linux-gnu) sha256=e9aea2c2b3476fc875dd8a89313a9a2862818519c0186bfb5b56d6f57bb08d98
   sqlite3 (2.10.2-aarch64-linux-musl) sha256=4986fc40cdf21342362b72a941df28e95cfe0e644f3ad2532d948b157c39dbee
